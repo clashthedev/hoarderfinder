@@ -80,6 +80,43 @@ Remote duplicate detection uses server-provided hashes without downloading file 
 
 The append-only audit log is stored at `~/.hoarderfinder/audit.jsonl` by default and can be viewed with `hoarderfinder --audit 100`. Set `HOARDERFINDER_HOME` to change the location used for the audit log and local quarantine data. Set `HOARDERFINDER_READONLY=1` (for example through system policy) to enforce read-only operation.
 
+## Config file, history and resumable scans
+
+Rules and defaults can be set in `~/.hoarderfinder/config.toml` (or `--config FILE`; location follows `HOARDERFINDER_HOME`). Command-line options override the file. All keys are optional:
+
+```toml
+roots = ["~/Downloads", "~/Projects"]   # used when no paths are given
+excludes = ["*/keep/*"]                 # same as --exclude
+
+[thresholds]                            # large_mb, old_days, log_days, cache_days, installer_days
+large_mb = 500
+old_days = 180
+
+[rules]
+disabled = ["old_downloads"]            # temp, old_logs, cache, installers, large, empty_files,
+                                        # old_downloads, artifact_dir, empty_dir, duplicates
+temp_extensions = [".tmp", ".bak"]      # also installer_extensions, log_extensions, temp_names
+
+[artifact_dirs]                         # replaces the built-in list
+node_modules = "Node dependencies"
+
+[[custom_rules]]                        # all given conditions must match
+name = "old-videos"
+category = "Old videos"
+safety = "review"                       # or "safe"
+extensions = [".mp4", ".mkv"]           # also name_glob, path_glob, min_mb, min_age_days
+min_mb = 100
+min_age_days = 365
+
+[throttle]
+max_files_per_sec = 2000
+max_mb_per_sec = 50
+```
+
+`--record` stores the scan in a local SQLite database (`state.db`, or `--state-db FILE`): the inventory of every file (schema version 1), a hash cache keyed by path, size and modification time so unchanged files are not re-hashed, and scan history. `--history [N]` lists recorded scans and `--diff [ID ID]` shows files added, removed and changed between two scans (default: the last two).
+
+`Ctrl+C` during a recorded scan cancels it cleanly, prints partial results (nothing is deleted, exit code 130) and keeps a checkpoint; continue with `--resume [ID]`. `--max-files-per-sec` and `--max-mb-per-sec` throttle the scan loop and hashing I/O.
+
 ## Tests
 
 Run the test suite with:

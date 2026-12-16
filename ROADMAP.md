@@ -38,11 +38,11 @@ Pure-Python 3.9+ package with no mandatory dependencies. Modules: `scanner`, `in
 7. **Tests are one file with no tests for `remote`, `android` or the GUI** (check coverage before refactoring).
 
 ## Phase 0 – Refactor into a reusable core
-- [ ] Versioned `ScanRecord`/`ScanResult` schema (device id, source id, mtime, hash, flags) with `schema_version`
-- [ ] Split the scanner into inventory (all files) and classification (rules), so a server can re-classify without rescanning
-- [ ] Rules as data: configurable thresholds and rule registry, with config file (TOML/YAML) for roots, excludes and rules
-- [ ] Local state store (SQLite) for scan cache, scan history and diff between scans
-- [ ] Throttling, cancel and resume support in the scan loop
+- [x] Versioned `ScanRecord`/`ScanResult` schema (device id, source id, mtime, hash, flags) with `schema_version`
+- [x] Split the scanner into inventory (all files) and classification (rules), so a server can re-classify without rescanning
+- [x] Rules as data: configurable thresholds and rule registry, with config file (TOML/YAML) for roots, excludes and rules
+- [x] Local state store (SQLite) for scan cache, scan history and diff between scans
+- [x] Throttling, cancel and resume support in the scan loop
 - [ ] Split `cli.py` into command modules; keep behaviour identical
 - [ ] Expand tests: `remote`, `android`, quarantine edge cases; keep CI on Linux, Windows, macOS
 - [ ] Packaging: PyPI release, Linux and macOS binaries in `release.yml`
