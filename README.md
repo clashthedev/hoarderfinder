@@ -46,6 +46,8 @@ Items marked `safe` are not guaranteed to be disposable; review the selection be
 
 The GUI groups scan results by category or folder. Each item and group can be included in or excluded from deletion. Double-click an item or use its context menu to open its containing folder. Only `safe` items are selected by default.
 
+The GUI also exposes the state/config features: tick **Record scan** to save a scan to the local history, **Cancel** to stop a running local scan (results are partial and deletion is disabled; recorded scans can be resumed), **History…** to list recorded scans, diff any two, or resume one, and **Load config…** to apply a TOML config (roots, excludes, rules, throttling).
+
 The CLI supports path patterns with repeatable `--exclude '*/project/*'`, interactive review with `-i`, and navigable HTML reports with `--html report.html`. Use `--json` for machine-readable output.
 
 ## Administrator privileges
