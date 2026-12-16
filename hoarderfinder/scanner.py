@@ -1,6 +1,7 @@
-"""Scan the filesystem and classify deletable files."""
+"""Scan the filesystem: inventory every file, then classify with data-driven rules."""
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import sys
@@ -8,24 +9,19 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Optional
 
-SAFE, REVIEW = "safe", "review"
+from .config import Config
+from .control import ScanCancelled, ScanControl
+from .rules import REVIEW, SAFE, VCS_DIRS, RuleConfig, classify, classify_record  # noqa: F401
+from .schema import (CANCELLED, COMPLETE, DIR, F_ARTIFACT, F_CACHE_ROOT, F_EMPTY, FILE, ScanRecord,
+                     ScanResult, default_device_id)
 
-# Directory names that are regenerable build/cache artifacts.
-ARTIFACT_DIRS = {
-    "node_modules": "Node dependencies (regenerable with npm install)",
-    "__pycache__": "Python bytecode cache",
-    ".pytest_cache": "pytest cache",
-    ".mypy_cache": "mypy cache",
-    ".gradle": "Gradle cache",
-    ".tox": "tox environments",
-}
-VCS_DIRS = {".git", ".hg", ".svn"}
-TEMP_EXT = {".tmp", ".temp", ".bak", ".old", ".swp", ".crdownload", ".part"}
-TEMP_NAMES = {"thumbs.db", ".ds_store", "desktop.ini"}
-LOG_EXT = {".log"}
-INSTALLER_EXT = {".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".iso", ".apk"}
+# Kept for backwards compatibility; the rules read these from RuleConfig defaults.
+_DEFAULTS = RuleConfig()
+ARTIFACT_DIRS = _DEFAULTS.artifact_dirs
+TEMP_EXT, TEMP_NAMES, LOG_EXT, INSTALLER_EXT = (
+    _DEFAULTS.temp_ext, _DEFAULTS.temp_names, _DEFAULTS.log_ext, _DEFAULTS.installer_ext)
 
 
 @dataclass
@@ -70,10 +66,12 @@ def is_protected(path: str | Path) -> bool:
     return any(p == r or r in p.parents for r in protected_roots())
 
 
-def dir_size(path: str) -> int:
+def dir_size(path: str, control: Optional[ScanControl] = None) -> int:
     total = 0
     for root, _, files in os.walk(path, onerror=lambda e: None):
         for f in files:
+            if control:
+                control.throttle_file()
             try:
                 total += os.lstat(os.path.join(root, f)).st_size
             except OSError:
@@ -95,30 +93,63 @@ def default_roots() -> list[str]:
     return [r for r in roots if os.path.isdir(r)]
 
 
-def scan(
+def _is_cache_root(root: str) -> bool:
+    low = root.lower()
+    return (os.sep + ".cache") in low or "cache" in os.path.basename(low) \
+        or os.path.abspath(root) == os.path.abspath(tempfile.gettempdir())
+
+
+def _classify(full, fn, st, cache_root, large_mb, old_days, now, add) -> None:
+    """Classify a single file stat; shared with the Android and rclone scanners."""
+    rec = ScanRecord(full, st.st_size, st.st_mtime, flags=[F_CACHE_ROOT] if cache_root else [])
+    it = classify_record(rec, RuleConfig(large_mb=large_mb, old_days=old_days), now)
+    if it:
+        add(it)
+
+
+# ---- inventory ----------------------------------------------------------------------------
+
+def _rel_parts(root: str, path: str) -> tuple:
+    rel = os.path.relpath(path, root)
+    return () if rel == "." else tuple(rel.split(os.sep))
+
+
+def inventory(
     roots: Iterable[str],
+    cfg: Optional[RuleConfig] = None,
     *,
-    large_mb: int = 500,
-    old_days: int = 180,
-    duplicates: bool = True,
-    now: float | None = None,
-    progress: Callable[[str], None] | None = None,
-) -> list[Item]:
-    now = now or time.time()
-    items: dict[str, Item] = {}
-    by_size: dict[int, list[str]] = {}
+    source_id: str = "local",
+    device_id: str = "",
+    control: Optional[ScanControl] = None,
+    cursor: Optional[dict] = None,
+    on_dir: Optional[Callable[[str], None]] = None,
+    checkpoint: Optional[Callable[[dict], None]] = None,
+) -> Iterator[ScanRecord]:
+    """Yield a ScanRecord for every file plus flagged directories (artifact/empty); no classification.
+
+    The walk is deterministic (sorted, pre-order). `checkpoint` receives a cursor after each fully
+    processed directory; passing it back as `cursor` skips everything already done.
+    """
+    cfg = cfg or RuleConfig()
+    control = control or ScanControl()
     roots = [os.path.abspath(r) for r in roots]
+    start_root = cursor["root"] if cursor else 0
+    done = tuple(cursor["parts"]) if cursor else None
 
-    def add(it: Item) -> None:
-        if it.path not in items and not is_protected(it.path):
-            it.needs_admin = not os.access(os.path.dirname(it.path) or ".", os.W_OK | os.X_OK)
-            items[it.path] = it
-
-    for root in roots:
+    for ri, root in enumerate(roots):
+        if ri < start_root:
+            continue
+        resume = done if ri == start_root else None
         cache_root = _is_cache_root(root)
+        flags = [F_CACHE_ROOT] if cache_root else []
         for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
-            if progress:
-                progress(dirpath)
+            control.check()
+            dirnames.sort()
+            filenames.sort()
+            parts = _rel_parts(root, dirpath)
+            skip_self = resume is not None and parts <= resume
+            if on_dir and not skip_self:
+                on_dir(dirpath)
             keep, had_artifact = [], False
             for d in dirnames:
                 full = os.path.join(dirpath, d)
@@ -127,95 +158,230 @@ def scan(
                 if d in VCS_DIRS:
                     had_artifact = True  # never look inside, never call the parent empty
                     continue
-                if d in ARTIFACT_DIRS:
-                    add(Item(full, dir_size(full), "Build/cache artifacts",
-                             ARTIFACT_DIRS[d], SAFE))
+                if d in cfg.artifact_dirs:
                     had_artifact = True
+                    if not skip_self:
+                        control.throttle_file()
+                        yield ScanRecord(full, dir_size(full, control), _mtime(full), DIR,
+                                         device_id, source_id, flags=[F_ARTIFACT])
                     continue  # don't descend
+                child = parts + (d,)
+                if resume is not None and child < resume and resume[:len(child)] != child:
+                    continue  # whole subtree finished before the checkpoint
                 keep.append(d)
             dirnames[:] = keep
-            if not keep and not had_artifact and not filenames and dirpath != root:
-                add(Item(dirpath, 0, "Empty folders", "Empty folder", SAFE))
-            for fn in filenames:
-                full = os.path.join(dirpath, fn)
-                try:
-                    st = os.lstat(full)
-                except OSError:
-                    continue
-                if not os.path.isfile(full) or os.path.islink(full):
-                    continue
-                _classify(full, fn, st, cache_root, large_mb, old_days, now, add)
-                if duplicates and st.st_size > 0:
-                    by_size.setdefault(st.st_size, []).append(full)
-
-    if duplicates:
-        for it in _find_duplicates(by_size, progress):
-            add(it)
-    return sorted(items.values(), key=lambda i: i.size, reverse=True)
+            if not skip_self:
+                if not keep and not had_artifact and not filenames and dirpath != root:
+                    yield ScanRecord(dirpath, 0, _mtime(dirpath), DIR, device_id, source_id, flags=[F_EMPTY])
+                for fn in filenames:
+                    control.throttle_file()
+                    full = os.path.join(dirpath, fn)
+                    try:
+                        st = os.lstat(full)
+                    except OSError:
+                        continue
+                    if not os.path.isfile(full) or os.path.islink(full):
+                        continue
+                    yield ScanRecord(full, st.st_size, st.st_mtime, FILE, device_id, source_id, flags=list(flags))
+            if checkpoint and not skip_self:
+                checkpoint({"root": ri, "parts": list(parts)})
 
 
-def _is_cache_root(root: str) -> bool:
-    low = root.lower()
-    return (os.sep + ".cache") in low or "cache" in os.path.basename(low) \
-        or os.path.abspath(root) == os.path.abspath(tempfile.gettempdir())
+def _mtime(path: str) -> float:
+    try:
+        return os.lstat(path).st_mtime
+    except OSError:
+        return 0.0
 
 
-def _classify(full, fn, st, cache_root, large_mb, old_days, now, add) -> None:
-    low, ext = fn.lower(), os.path.splitext(fn.lower())[1]
-    age_days = (now - st.st_mtime) / 86400
-    if low in TEMP_NAMES or ext in TEMP_EXT or fn.endswith("~"):
-        add(Item(full, st.st_size, "Temporary files", "Temporary/backup file", SAFE))
-    elif ext in LOG_EXT and age_days > 30:
-        add(Item(full, st.st_size, "Old logs", f"Log not modified for {int(age_days)} days", SAFE))
-    elif cache_root and age_days > 7:
-        add(Item(full, st.st_size, "Cache", "Older cache/temp file", SAFE))
-    elif ext in INSTALLER_EXT and age_days > 30 and "download" in full.lower():
-        add(Item(full, st.st_size, "Downloaded installers", "Installer/disk image in Downloads", REVIEW))
-    elif st.st_size >= large_mb * 1024 * 1024:
-        add(Item(full, st.st_size, "Large files", f"Larger than {large_mb} MB", REVIEW))
-    elif st.st_size == 0:
-        add(Item(full, 0, "Empty files", "Zero-byte file", REVIEW))
-    elif age_days > old_days and "download" in full.lower():
-        add(Item(full, st.st_size, "Old downloads", f"Not modified for {int(age_days)} days", REVIEW))
+# ---- hashing for duplicate detection ------------------------------------------------------
 
-
-def _hash(path: str, limit: int | None = None) -> str | None:
+def _hash(path: str, limit: Optional[int] = None, control: Optional[ScanControl] = None) -> Optional[str]:
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
             if limit:
-                h.update(f.read(limit))
+                data = f.read(limit)
+                if control:
+                    control.throttle_bytes(len(data))
+                h.update(data)
             else:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
+                    if control:
+                        control.throttle_bytes(len(chunk))
                     h.update(chunk)
     except OSError:
         return None
     return h.hexdigest()
 
 
-def _find_duplicates(by_size, progress) -> Iterator[Item]:
-    """Yield all but the oldest copy of each duplicate group."""
-    for size, paths in by_size.items():
-        if len(paths) < 2:
+def hash_duplicates(
+    records: list,
+    *,
+    control: Optional[ScanControl] = None,
+    cache_get: Optional[Callable[[ScanRecord], Optional[str]]] = None,
+    on_hashed: Optional[Callable[[ScanRecord], None]] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Fill `record.hash` for files that share their size with another file (cheap prefix hash first)."""
+    control = control or ScanControl()
+    by_size: dict = {}
+    for r in records:
+        if r.kind == FILE and r.size > 0:
+            by_size.setdefault(r.size, []).append(r)
+    for group in by_size.values():
+        if len(group) < 2:
             continue
-        quick: dict[str, list[str]] = {}
-        for p in paths:
-            h = _hash(p, 4096)
+        quick: dict = {}
+        for r in group:
+            control.check()
+            h = _hash(r.path, 4096, control)
             if h:
-                quick.setdefault(h, []).append(p)
-        for group in quick.values():
-            if len(group) < 2:
+                quick.setdefault(h, []).append(r)
+        for same_prefix in quick.values():
+            if len(same_prefix) < 2:
                 continue
-            full: dict[str, list[str]] = {}
-            for p in group:
-                if progress:
-                    progress(p)
-                h = _hash(p)
-                if h:
-                    full.setdefault(h, []).append(p)
-            for same in full.values():
-                if len(same) < 2:
+            for r in same_prefix:
+                if r.hash:
                     continue
-                same.sort(key=lambda p: (os.path.getmtime(p), p))
-                for dup in same[1:]:
-                    yield Item(dup, size, "Duplicates", f"Identical copy of {same[0]}", REVIEW)
+                control.check()
+                r.hash = cache_get(r) if cache_get else None
+                if not r.hash:
+                    if progress:
+                        progress(r.path)
+                    r.hash = _hash(r.path, None, control)
+                if r.hash and on_hashed:
+                    on_hashed(r)
+
+
+# ---- orchestration ------------------------------------------------------------------------
+
+_FLUSH_EVERY = 1000
+
+
+def run_scan(
+    roots: Iterable[str],
+    cfg: Optional[RuleConfig] = None,
+    *,
+    control: Optional[ScanControl] = None,
+    store=None,
+    resume: Optional[int] = None,
+    source_id: str = "local",
+    device_id: Optional[str] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> ScanResult:
+    """Inventory (and hash duplicate candidates) into a ScanResult; cancellable and resumable.
+
+    With a `store`, progress is checkpointed so a cancelled or interrupted scan can be continued by
+    passing its id as `resume`; unchanged files reuse cached hashes (keyed by path, size, mtime).
+    """
+    cfg = cfg or RuleConfig()
+    control = control or ScanControl()
+    device_id = device_id or default_device_id()
+    records: list = []
+    cursor: Optional[dict] = None
+    scan_id = None
+    started = time.time()
+    if resume is not None:
+        if store is None:
+            raise ValueError("resume requires a state store")
+        info = store.get_scan(resume)
+        if not info:
+            raise KeyError(f"no scan with id {resume}")
+        if info.status == COMPLETE:
+            raise ValueError(f"scan {resume} is already complete")
+        scan_id, roots, cursor = info.id, info.roots, info.cursor
+        source_id, device_id, started = info.source_id, info.device_id, info.started
+        records = store.load_records(scan_id)
+    roots = [os.path.abspath(r) for r in roots]
+    if store is not None and scan_id is None:
+        scan_id = store.start_scan(source_id, device_id, roots, started)
+
+    pending: list = []
+    cp: dict = {"cursor": cursor}
+
+    def flush() -> None:
+        if store is not None and (pending or cp.get("dirty")):
+            store.save_progress(scan_id, pending, cp["cursor"])
+            pending.clear()
+            cp["dirty"] = False
+
+    def on_checkpoint(c: dict) -> None:
+        cp["cursor"], cp["dirty"] = c, True
+        if len(pending) >= _FLUSH_EVERY:
+            flush()
+
+    def cache_get(r: ScanRecord) -> Optional[str]:
+        return store.cache_get(source_id, r.path, r.size, r.mtime) if store is not None else None
+
+    status = COMPLETE
+    try:
+        if not (cursor and cursor.get("inventory_done")):
+            for rec in inventory(roots, cfg, source_id=source_id, device_id=device_id, control=control,
+                                 cursor=cursor, on_dir=progress, checkpoint=on_checkpoint):
+                records.append(rec)
+                pending.append(rec)
+            cp["cursor"], cp["dirty"] = {"inventory_done": True}, True
+        if cfg.duplicates and "duplicates" not in cfg.disabled:
+            hashed: list = []
+
+            def on_hashed(r: ScanRecord) -> None:
+                hashed.append(r)
+                pending.append(r)  # persists the hash with the record
+                if len(hashed) >= 200:
+                    flush()
+                    if store is not None:
+                        store.cache_put(source_id, hashed)
+                    hashed.clear()
+            try:
+                hash_duplicates(records, control=control, cache_get=cache_get, on_hashed=on_hashed,
+                                progress=progress)
+            finally:
+                if store is not None:
+                    store.cache_put(source_id, hashed)
+    except ScanCancelled:
+        status = CANCELLED
+    finally:
+        flush()
+
+    result = ScanResult(source_id=source_id, device_id=device_id, roots=roots, started=started,
+                        finished=time.time(), status=status, records=records, scan_id=scan_id)
+    if store is not None:
+        flagged = classify(records, cfg)
+        store.finish_scan(scan_id, status, len(flagged), sum(i.size for i in flagged), cp["cursor"])
+    return result
+
+
+def local_items(result_or_records, cfg: Optional[RuleConfig] = None, *, now: Optional[float] = None,
+                excludes: Iterable[str] = ()) -> list:
+    """Classify and apply local-only policy: protected paths, admin requirement, excludes."""
+    records = getattr(result_or_records, "records", result_or_records)
+    excludes = list(excludes)
+    items = []
+    for it in classify(records, cfg, now):
+        if is_protected(it.path) or any(fnmatch.fnmatch(it.path, g) for g in excludes):
+            continue
+        it.needs_admin = not os.access(os.path.dirname(it.path) or ".", os.W_OK | os.X_OK)
+        items.append(it)
+    return sorted(items, key=lambda i: i.size, reverse=True)
+
+
+def scan(
+    roots: Iterable[str],
+    *,
+    large_mb: Optional[float] = None,
+    old_days: Optional[int] = None,
+    duplicates: Optional[bool] = None,
+    now: Optional[float] = None,
+    progress: Optional[Callable[[str], None]] = None,
+    config: Optional[Config] = None,
+    control: Optional[ScanControl] = None,
+    store=None,
+    resume: Optional[int] = None,
+) -> list:
+    """Scan local folders and return classified Items (the original high-level API)."""
+    from .config import with_overrides
+    cfg = with_overrides((config.rules if config else RuleConfig()), large_mb=large_mb,
+                         old_days=old_days, duplicates=duplicates)
+    result = run_scan(roots, cfg, control=control, store=store, resume=resume, progress=progress)
+    return local_items(result, cfg, now=now, excludes=config.excludes if config else ())

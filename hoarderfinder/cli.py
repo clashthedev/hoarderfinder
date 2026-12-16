@@ -4,15 +4,19 @@ import argparse
 import os
 import fnmatch
 import json
+import signal
 import sys
+import threading
 import time
 from collections import defaultdict
 
 from . import audit
+from .config import ConfigError, load_config, with_overrides
+from .control import ScanControl
 from .deleter import delete_paths
 from .privileges import is_admin, relaunch_elevated
 from .insights import enrich
-from .scanner import SAFE, default_roots, scan
+from .scanner import SAFE, default_roots, local_items, run_scan
 
 
 def human(n: float) -> str:
@@ -53,6 +57,82 @@ def quarantine_cmds(a) -> int:
     return 0
 
 
+def state_cmds(a) -> int:
+    from .state import StateStore
+    with StateStore(a.state_db) as st:
+        if a.history:
+            for s in st.list_scans(a.history):
+                when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.started))
+                print(f"#{s.id:<4} {when}  {s.status:<9} {s.item_count:>6} items {human(s.item_bytes):>9}  "
+                      f"{s.source_id}  {', '.join(s.roots)}")
+            return 0
+        ids = a.diff
+        if not ids:
+            scans = [s for s in st.list_scans(50) if s.status == "complete"][:2]
+            if len(scans) < 2:
+                print("Error: need at least two completed recorded scans to diff.", file=sys.stderr)
+                return 1
+            ids = [scans[1].id, scans[0].id]
+        if len(ids) != 2 or not all(str(i).isdigit() for i in ids) \
+                or any(st.get_scan(int(i)) is None for i in ids):
+            print("Error: --diff takes two existing scan ids (see --history).", file=sys.stderr)
+            return 1
+        d = st.diff(int(ids[0]), int(ids[1]))
+        if a.json:
+            print(json.dumps(d.to_dict(), indent=2, ensure_ascii=False))
+            return 0
+        print(f"Diff #{ids[0]} -> #{ids[1]}: +{len(d.added)} added ({human(sum(r.size for r in d.added))}), "
+              f"-{len(d.removed)} removed ({human(sum(r.size for r in d.removed))}), "
+              f"~{len(d.changed)} changed")
+        for tag, recs in (("+", d.added), ("-", d.removed), ("~", [n for _, n in d.changed])):
+            for r in recs[:20]:
+                print(f"  {tag} {human(r.size):>9}  {r.path}")
+            if len(recs) > 20:
+                print(f"  {tag} ... and {len(recs) - 20} more")
+    return 0
+
+
+def local_scan(a, cfg, rules):
+    """Run a local scan; returns (items, None) or (None, exit_code)."""
+    from .state import StateStore
+    control = ScanControl(a.max_files_per_sec or cfg.max_files_per_sec, a.max_mb_per_sec or cfg.max_mb_per_sec)
+    store = StateStore(a.state_db) if (a.record or a.resume) else None
+    resume = None
+    try:
+        if a.resume:
+            if a.resume == "last":
+                info = store.latest_resumable()
+            else:
+                info = store.get_scan(int(a.resume)) if a.resume.isdigit() else None
+            if info is None or info.status == "complete":
+                print("Error: no resumable scan found (see --history).", file=sys.stderr)
+                return None, 1
+            resume = info.id
+            print(f"Resuming scan #{resume}: {', '.join(info.roots)}")
+        old = None
+        if threading.current_thread() is threading.main_thread():
+            old = signal.signal(signal.SIGINT, lambda *_: control.cancel())
+        try:
+            result = run_scan(a.paths or cfg.roots or default_roots(), rules, control=control,
+                              store=store, resume=resume)
+        finally:
+            if old is not None:
+                signal.signal(signal.SIGINT, old)
+        items = local_items(result, rules, excludes=cfg.excludes)
+        if result.status == "cancelled":
+            print("Scan cancelled; results below are partial; nothing will be deleted.", file=sys.stderr)
+            if store is not None:
+                print(f"Resume with: hoarderfinder --resume {result.scan_id}", file=sys.stderr)
+            a.delete = None
+            a.cancelled = True
+        elif store is not None:
+            print(f"Scan recorded as #{result.scan_id}.", file=sys.stderr)
+        return items, None
+    finally:
+        if store is not None:
+            store.close()
+
+
 def fmt_usage(i) -> str:
     bits = []
     if i.last_used:
@@ -67,8 +147,21 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="hoarderfinder", description="Find and remove unnecessary files.")
     ap.add_argument("paths", nargs="*", help="folders to scan (default: Downloads, Desktop, cache, temp)")
     ap.add_argument("--gui", action="store_true", help="open the graphical interface")
-    ap.add_argument("--large-mb", type=int, default=500)
-    ap.add_argument("--old-days", type=int, default=180)
+    ap.add_argument("--large-mb", type=int, default=None, help="large-file threshold (default: 500)")
+    ap.add_argument("--old-days", type=int, default=None, help="old-download threshold (default: 180)")
+    ap.add_argument("--config", metavar="FILE",
+                    help="TOML config (default: $HOARDERFINDER_HOME/config.toml, ~/.hoarderfinder/config.toml)")
+    ap.add_argument("--record", action="store_true",
+                    help="record this scan in the local state database (history, diff, hash cache)")
+    ap.add_argument("--resume", nargs="?", const="last", metavar="ID",
+                    help="continue a cancelled/interrupted recorded scan (default: the latest)")
+    ap.add_argument("--history", nargs="?", const=20, type=int, metavar="N",
+                    help="list the last N recorded scans (default: 20)")
+    ap.add_argument("--diff", nargs="*", metavar="ID",
+                    help="compare two recorded scans (default: the last two completed)")
+    ap.add_argument("--state-db", metavar="FILE", help="state database (default: $HOARDERFINDER_HOME/state.db)")
+    ap.add_argument("--max-files-per-sec", type=float, metavar="N", help="throttle the scan loop")
+    ap.add_argument("--max-mb-per-sec", type=float, metavar="N", help="throttle hashing I/O")
     ap.add_argument("--no-duplicates", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
@@ -110,6 +203,17 @@ def main(argv=None) -> int:
         return 5
     if a.undo_list or a.undo or a.purge:
         return quarantine_cmds(a)
+    if a.history is not None or a.diff is not None:
+        return state_cmds(a)
+    try:
+        cfg = load_config(a.config)
+    except ConfigError as e:
+        print("Config error:", e, file=sys.stderr)
+        return 6
+    rules = with_overrides(cfg.rules, large_mb=a.large_mb, old_days=a.old_days,
+                           duplicates=False if a.no_duplicates else None)
+    a.large_mb, a.old_days = rules.large_mb, rules.old_days
+    a.exclude = list(a.exclude) + cfg.excludes
 
     if a.elevate and not is_admin():
         passthru = [x for x in (argv if argv is not None else sys.argv[1:]) if x != "--elevate"]
@@ -145,8 +249,9 @@ def main(argv=None) -> int:
             print("rclone error:", e, file=sys.stderr)
             return 4
     else:
-        items = scan(a.paths or default_roots(), large_mb=a.large_mb, old_days=a.old_days,
-                     duplicates=not a.no_duplicates)
+        items, rc = local_scan(a, cfg, rules)
+        if rc is not None:
+            return rc
     enrich(items)
     items = [i for i in items if not any(fnmatch.fnmatch(i.path, g) for g in a.exclude)]
     if a.html:
@@ -210,7 +315,7 @@ def main(argv=None) -> int:
         if r.denied:
             print(f"{len(r.denied)} items could not be deleted due to insufficient permissions; rerun with --elevate.")
         return 0 if not r.errors else 2
-    return 0
+    return 130 if getattr(a, "cancelled", False) else 0
 
 
 if __name__ == "__main__":
