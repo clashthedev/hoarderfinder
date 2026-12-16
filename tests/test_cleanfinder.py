@@ -130,3 +130,77 @@ class AndroidTests(unittest.TestCase):
         r = self.android.delete([Item("/system/bin/sh", 1, "x", "x", "safe")], "FAKE1")
         self.assertEqual(len(r.errors), 1)
         self.assertFalse(self.android.is_allowed("/sdcard/../data/x"))
+
+
+FAKE_RCLONE = """#!PYTHON
+import hashlib, json, os, shutil, sys
+root = os.environ["FAKE_REMOTE"]
+def loc(p): return os.path.join(root, p.split(":", 1)[1])
+a = sys.argv[1:]
+if a[0] == "lsjson":
+    base = loc(a[-1]); out = []
+    for d, _, fs in os.walk(base):
+        for f in fs:
+            fp = os.path.join(d, f)
+            out.append({"Path": os.path.relpath(fp, base), "Name": f, "Size": os.path.getsize(fp),
+                        "ModTime": "2020-01-01T00:00:00Z",
+                        "Hashes": {"sha1": hashlib.sha1(open(fp, "rb").read()).hexdigest()}})
+    print(json.dumps(out))
+elif a[0] == "moveto":
+    os.makedirs(os.path.dirname(loc(a[2])), exist_ok=True); shutil.move(loc(a[1]), loc(a[2]))
+elif a[0] == "deletefile": os.remove(loc(a[1]))
+elif a[0] == "lsf":
+    if not os.path.exists(loc(a[1])): sys.exit(3)
+    print(os.path.basename(a[1]))
+elif a[0] == "purge": shutil.rmtree(loc(a[1]))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "fake rclone uses a POSIX shebang")
+class RemoteTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        from cleanfinder import remote
+        self.remote = remote
+        self.d = tempfile.mkdtemp(prefix="cf_rc_")
+        os.makedirs(f"{self.d}/bin")
+        with open(f"{self.d}/bin/rclone", "w") as f:
+            f.write(FAKE_RCLONE.replace("#!PYTHON", "#!" + sys.executable))
+        os.chmod(f"{self.d}/bin/rclone", 0o755)
+        os.makedirs(f"{self.d}/r/share")
+        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_REMOTE", "CLEANFINDER_HOME", "CLEANFINDER_READONLY")}
+        os.environ.update(PATH=f"{self.d}/bin:" + os.environ["PATH"], FAKE_REMOTE=f"{self.d}/r",
+                          CLEANFINDER_HOME=f"{self.d}/home")
+        os.environ.pop("CLEANFINDER_READONLY", None)
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_scan_quarantine_restore_audit_readonly(self):
+        from cleanfinder import audit
+        touch(f"{self.d}/r/share/a.tmp", b"abc")
+        touch(f"{self.d}/r/share/d1.bin", b"same")
+        touch(f"{self.d}/r/share/sub/d2.bin", b"same")
+        items = self.remote.scan("fake:share")
+        cats = [i.category for i in items]
+        self.assertIn("File temporanei", cats)
+        self.assertEqual(cats.count("Duplicati"), 1)
+        tmp = [i for i in items if i.path.endswith("a.tmp")]
+        os.environ["CLEANFINDER_READONLY"] = "1"
+        with self.assertRaises(PermissionError):
+            self.remote.delete(tmp, "fake:share")
+        del os.environ["CLEANFINDER_READONLY"]
+        r = self.remote.delete(tmp, "fake:share")
+        self.assertEqual(r.errors, [])
+        self.assertFalse(os.path.exists(f"{self.d}/r/share/a.tmp"))
+        q.restore("last")
+        self.assertTrue(os.path.exists(f"{self.d}/r/share/a.tmp"))
+        self.assertTrue(any(e["action"] == "delete" and e["ok"] for e in audit.read()))
+
+    def test_refuses_paths_outside_scanned_root(self):
+        from cleanfinder.scanner import Item
+        r = self.remote.delete([Item("fake:other/x", 1, "x", "x", "safe"),
+                                Item("other:share/x", 1, "x", "x", "safe")], "fake:share")
+        self.assertEqual(len(r.errors), 2)

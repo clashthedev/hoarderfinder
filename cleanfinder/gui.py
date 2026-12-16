@@ -6,11 +6,11 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .cli import human
 from .deleter import delete_paths
-from . import android
+from . import android, remote
 from .insights import enrich
 from .privileges import is_admin, relaunch_elevated
 from .scanner import SAFE, default_roots, scan
@@ -35,6 +35,7 @@ class App(tk.Tk):
         self.title("CleanFinder")
         self.geometry("1100x650")
         self.roots = default_roots()
+        self.rclone = None       # rclone 'nome:percorso' when scanning cloud/NAS
         self.serial = None       # ADB serial when scanning an Android phone
         self.items = []          # list[Item]
         self.checked = {}        # path -> bool (False = excluded from deletion)
@@ -47,6 +48,7 @@ class App(tk.Tk):
         self.lbl = ttk.Label(top, text=self._roots_text(), wraplength=700)
         self.lbl.pack(side="left")
         ttk.Button(top, text="Analizza", command=self.start_scan).pack(side="right")
+        ttk.Button(top, text="Cloud/NAS (rclone)", command=self.pick_remote).pack(side="right", padx=6)
         ttk.Button(top, text="Android (ADB)", command=self.pick_android).pack(side="right", padx=6)
         ttk.Button(top, text="Aggiungi cartella…", command=self.add_root).pack(side="right", padx=6)
 
@@ -139,7 +141,15 @@ class App(tk.Tk):
         ttk.Button(row, text="Svuota scaduti (>30 gg)", command=do_purge).pack(side="left", padx=6)
         load()
 
+    def pick_remote(self):
+        r = simpledialog.askstring("Storage remoto", "Remote rclone (nome:percorso), es. nas:condiviso/progetti")
+        if r:
+            self.rclone, self.serial = r.strip(), None
+            self.lbl.config(text=f"Storage remoto: {self.rclone}")
+            self.start_scan()
+
     def pick_android(self):
+        self.rclone = None
         try:
             self.serial = android.resolve_serial(None)
         except android.AdbError as e:
@@ -150,12 +160,14 @@ class App(tk.Tk):
         self.start_scan()
 
     def _roots_text(self):
+        if self.rclone:
+            return f"Storage remoto: {self.rclone}"
         if self.serial:
             return f"Dispositivo Android {self.serial}"
         return "Cartelle analizzate: " + ", ".join(self.roots)
 
     def add_root(self):
-        self.serial = None
+        self.serial = self.rclone = None
         d = filedialog.askdirectory()
         if d and d not in self.roots:
             self.roots.append(d)
@@ -169,12 +181,14 @@ class App(tk.Tk):
 
     def _scan(self):
         try:
-            if self.serial:
+            if self.rclone:
+                items = remote.scan(self.rclone)
+            elif self.serial:
                 items = android.scan(self.serial)
             else:
                 items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
-        except android.AdbError as e:
-            self.after(0, messagebox.showerror, "Android", str(e))
+        except (android.AdbError, remote.RcloneError) as e:
+            self.after(0, messagebox.showerror, "Errore", str(e))
             return
         self.after(0, self.status.config, {"text": "Raccolta informazioni su utilizzo e provenienza…"})
         enrich(items)
@@ -296,10 +310,17 @@ class App(tk.Tk):
             msg += "\n\nAttenzione: la selezione include elementi da rivedere (non 'safe')."
         if not messagebox.askyesno("Conferma", msg, icon="warning"):
             return
-        if self.serial:
-            r = android.delete(sel, self.serial, mode="permanent" if mode == "permanent" else "quarantine")
-        else:
-            r = delete_paths([i.path for i in sel], mode=mode)
+        m = "permanent" if mode == "permanent" else "quarantine"
+        try:
+            if self.rclone:
+                r = remote.delete(sel, self.rclone, mode=m)
+            elif self.serial:
+                r = android.delete(sel, self.serial, mode=m)
+            else:
+                r = delete_paths([i.path for i in sel], mode=mode)
+        except PermissionError as e:  # read-only policy
+            messagebox.showerror("CleanFinder", str(e))
+            return
         done = set(r.deleted)
         self.items = [i for i in self.items if i.path not in done]
         self.render()

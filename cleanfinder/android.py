@@ -12,6 +12,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
+from . import audit
 from .deleter import Result
 from .scanner import REVIEW, Item, _classify
 
@@ -125,6 +126,7 @@ def _duplicates(serial, by_size):
 def delete(items, serial: str, *, mode: str = "quarantine") -> Result:
     """Delete on the device. 'trash' isn't available on Android, so it maps to quarantine."""
     from . import quarantine as q
+    audit.require_writable()
     res = Result()
     for it in items:
         p = it.path
@@ -138,9 +140,11 @@ def delete(items, serial: str, *, mode: str = "quarantine") -> Result:
                 dest = f"{QUARANTINE}/{eid}"
                 _sh(serial, f"mkdir -p {shlex.quote(dest)} && mv -- {shlex.quote(p)} {shlex.quote(dest + '/')}")
                 q.record(eid, p, f"{dest}/{posixpath.basename(p)}", it.size, adb=serial)
+            audit.log("delete", p, backend=f"adb:{serial}", mode=mode, size=it.size)
             res.freed += it.size
             res.deleted.append(p)
         except Exception as e:
+            audit.log("delete", p, backend=f"adb:{serial}", mode=mode, size=it.size, ok=False, error=str(e))
             res.errors.append((p, str(e)))
     return res
 

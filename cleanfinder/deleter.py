@@ -10,6 +10,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import audit
 from .quarantine import quarantine
 from .scanner import is_protected
 
@@ -76,6 +77,7 @@ def _size(path: str) -> int:
 
 def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") -> Result:
     """mode: 'quarantine' (undoable, default), 'trash' (OS bin) or 'permanent'."""
+    audit.require_writable()
     if permanent:
         mode = "permanent"
     res = Result()
@@ -95,6 +97,8 @@ def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") ->
                 move_to_trash(p)
             else:
                 quarantine(p, size)
+            if mode != "quarantine":  # quarantine() audits itself
+                audit.log("delete", p, mode=mode, size=size)
             res.freed += size
             res.deleted.append(p)
         except PermissionError as e:
@@ -102,6 +106,7 @@ def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") ->
                 res.errors.append((p, str(e)))
             else:
                 res.denied.append(p)
+                audit.log("delete", p, mode=mode, ok=False, error="permessi insufficienti")
                 res.errors.append((p, "permessi insufficienti (servono privilegi di amministratore)"))
         except Exception as e:  # keep going on per-item errors
             res.errors.append((p, str(e)))

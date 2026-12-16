@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import fnmatch
 import json
 import sys
 import time
 from collections import defaultdict
 
+from . import audit
 from .deleter import delete_paths
 from .privileges import is_admin, relaunch_elevated
 from .insights import enrich
@@ -79,6 +81,12 @@ def main(argv=None) -> int:
     ap.add_argument("--android", nargs="?", const="", metavar="SERIALE",
                     help="analizza un telefono Android collegato via ADB (i 'paths' sono percorsi sul dispositivo, "
                          "es. /sdcard/Download)")
+    ap.add_argument("--remote", metavar="NOME:PERCORSO",
+                    help="analizza uno storage remoto (cloud, NAS, SFTP, S3...) tramite rclone, es. nas:condiviso/progetti")
+    ap.add_argument("--read-only", action="store_true",
+                    help="modalità sola lettura: nessuna cancellazione/ripristino (anche via CLEANFINDER_READONLY=1)")
+    ap.add_argument("--audit", nargs="?", const=50, type=int, metavar="N",
+                    help="mostra le ultime N operazioni dell'audit log (default 50)")
     ap.add_argument("--delete", choices=["safe", "all"], help="cancella gli elementi 'safe' o tutti (chiede conferma)")
     ap.add_argument("--mode", choices=["quarantine", "trash", "permanent"], default="quarantine",
                     help="quarantine (default, annullabile per 30 gg), trash (cestino OS) o permanent")
@@ -89,6 +97,17 @@ def main(argv=None) -> int:
     ap.add_argument("-y", "--yes", action="store_true", help="non chiedere conferma")
     a = ap.parse_args(argv)
 
+    if a.read_only:
+        os.environ["CLEANFINDER_READONLY"] = "1"
+    if a.audit is not None:
+        for r in audit.read(a.audit):
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['ts']))}  {r['user']}@{r['host']}  "
+                  f"{r['action']:<8} {r['backend']:<12} {'OK ' if r['ok'] else 'ERR'} {r['path']}"
+                  + (f"  [{r['error']}]" if r.get("error") else ""))
+        return 0
+    if (a.undo or a.purge) and audit.read_only():
+        print("Errore: modalità sola lettura attiva.", file=sys.stderr)
+        return 5
     if a.undo_list or a.undo or a.purge:
         return quarantine_cmds(a)
 
@@ -115,6 +134,15 @@ def main(argv=None) -> int:
                                  duplicates=not a.no_duplicates)
         except android.AdbError as e:
             print("Errore ADB:", e, file=sys.stderr)
+            return 4
+    elif a.remote:
+        from . import remote
+        try:
+            print(f"Storage remoto: {a.remote}")
+            items = remote.scan(a.remote, large_mb=a.large_mb, old_days=a.old_days,
+                                duplicates=not a.no_duplicates)
+        except remote.RcloneError as e:
+            print("Errore rclone:", e, file=sys.stderr)
             return 4
     else:
         items = scan(a.paths or default_roots(), large_mb=a.large_mb, old_days=a.old_days,
@@ -146,9 +174,12 @@ def main(argv=None) -> int:
         if adm and not is_admin():
             print(f"Nota: {len(adm)} elementi ({human(sum(i.size for i in adm))}) richiedono privilegi di "
                   "amministratore; riesegui con --elevate per poterli cancellare.")
-        elif is_admin() and not serial:
+        elif is_admin() and not serial and not a.remote:
             print("Attenzione: in esecuzione con privilegi elevati, controlla bene la selezione.")
 
+    if a.delete and audit.read_only():
+        print("Modalità sola lettura: analisi completata, nessuna cancellazione eseguita.", file=sys.stderr)
+        return 5
     if a.delete:
         sel = [i for i in items if a.delete == "all" or i.safety == SAFE]
         if a.interactive:
@@ -157,7 +188,7 @@ def main(argv=None) -> int:
             print("Niente da cancellare.")
             return 0
         mode_ = "permanent" if a.permanent else a.mode
-        if serial and mode_ == "trash":
+        if (serial or a.remote) and mode_ == "trash":
             mode_ = "quarantine"  # Android has no accessible OS trash
         mode = {"permanent": "DEFINITIVAMENTE", "trash": "nel cestino",
                 "quarantine": "in quarantena (annullabile con --undo per 30 giorni)"}[mode_]
@@ -167,7 +198,9 @@ def main(argv=None) -> int:
             return 1
         if not is_admin() and any(i.needs_admin for i in sel):
             print("Alcuni elementi richiedono privilegi di amministratore e probabilmente falliranno (usa --elevate).")
-        if serial:
+        if a.remote:
+            r = remote.delete(sel, a.remote, mode="permanent" if mode_ == "permanent" else "quarantine")
+        elif serial:
             r = android.delete(sel, serial, mode="permanent" if mode_ == "permanent" else "quarantine")
         else:
             r = delete_paths([i.path for i in sel], mode=mode_)

@@ -63,3 +63,13 @@ python -m unittest discover tests
   Si tocca solo l'archivio condiviso (`/sdcard`, `/storage/emulated`); il cestino di sistema non esiste su Android.
 - **Sul telefono con Termux**: `pkg install python`, `termux-setup-storage`, poi `pip install .` e `cleanfinder` (CLI, senza GUI): Download, DCIM/.thumbnails, Pictures, Movies, Documents sono aggiunti ai percorsi predefiniti.
 - Limiti: la cronologia "ultimo utilizzo" dell'app non è disponibile su Android (si usa la data di modifica); i dati privati delle app (`/data`, `Android/data` su Android 11+) non sono accessibili senza root.
+
+## Storage remoti (cloud, NAS) e uso aziendale
+
+- **NAS / share di rete montati** (SMB/NFS, unità `Z:`, `\\\\server\\share`): basta passarli come cartelle normali, tutto funziona come in locale.
+- **Cloud e protocolli remoti** tramite [rclone](https://rclone.org) (S3, Azure Blob, Google Drive, OneDrive, SharePoint, Dropbox, SFTP, SMB, WebDAV…): configura il remote con `rclone config`, poi
+  `cleanfinder --remote nas:condiviso/progetti --html report.html`.
+  I duplicati si trovano con gli hash calcolati dal server (nulla viene scaricato). Cancellazione = spostamento lato server in `.cleanfinder_quarantine/` dentro il remote scansionato (annullabile con `--undo`); `--mode permanent` elimina davvero. Solo i percorsi sotto il remote scansionato sono modificabili.
+- **Audit log** append-only in `~/.cleanfinder/audit.jsonl` (utente, host, backend, azione, percorso, esito); `cleanfinder --audit 100` lo mostra. La cartella si cambia con `CLEANFINDER_HOME`.
+- **Sola lettura**: `--read-only` oppure `CLEANFINDER_READONLY=1` (impostabile da policy/GPO/MDM): analisi e report sì, ma cancellazioni, ripristini e purge sono bloccati anche a livello di libreria.
+- Prossimo passo previsto: modalità agent che invia report e audit a un server centrale (i report `--json` e l'audit JSONL sono già il formato di scambio).
