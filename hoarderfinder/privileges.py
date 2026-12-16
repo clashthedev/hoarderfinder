@@ -18,15 +18,15 @@ def is_admin() -> bool:
 
 
 def relaunch_elevated(args: list[str]) -> bool:
-    """Start `python -m cleanfinder <args>` with elevated rights. True if launch was started.
+    """Start `python -m hoarderfinder <args>` with elevated rights. True if launch was started.
 
     The OS shows its own authentication prompt; the current process should exit afterwards.
     """
-    cmd = [sys.executable, "-m", "cleanfinder", *args]
+    cmd = [sys.executable, "-m", "hoarderfinder", *args]
     try:
         if sys.platform == "win32":
             import ctypes
-            params = subprocess.list2cmdline(["-m", "cleanfinder", *args])
+            params = subprocess.list2cmdline(["-m", "hoarderfinder", *args])
             return ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1) > 32
         if sys.platform == "darwin":
             line = " ".join(shlex.quote(c) for c in cmd).replace("\\", "\\\\").replace('"', '\\"')

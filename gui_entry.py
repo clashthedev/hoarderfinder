@@ -1,3 +1,3 @@
-from cleanfinder.gui import run
+from hoarderfinder.gui import run
 
 run()

@@ -45,13 +45,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller
-      - run: pyinstaller --onefile --name cleanfinder cli_entry.py
-      - run: pyinstaller --onefile --windowed --name cleanfinder-gui gui_entry.py
-      - run: Compress-Archive -Path dist\*.exe -DestinationPath cleanfinder-windows-x64.zip
+      - run: pyinstaller --onefile --name hoarderfinder cli_entry.py
+      - run: pyinstaller --onefile --windowed --name hoarderfinder-gui gui_entry.py
+      - run: Compress-Archive -Path dist\*.exe -DestinationPath hoarderfinder-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: cleanfinder-windows-x64.zip
+          path: hoarderfinder-windows-x64.zip
 
   release:
     needs: windows
@@ -64,4 +64,4 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
-        run: gh release create "$TAG" cleanfinder-windows-x64.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: gh release create "$TAG" hoarderfinder-windows-x64.zip --repo "$GITHUB_REPOSITORY" --generate-notes

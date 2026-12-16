@@ -18,7 +18,7 @@ from .scanner import REVIEW, Item, _classify
 
 DEFAULT_ROOTS = ["/sdcard/Download", "/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Movies",
                  "/sdcard/Documents", "/sdcard/WhatsApp", "/sdcard/Android/media"]
-QUARANTINE = "/sdcard/.cleanfinder_quarantine"
+QUARANTINE = "/sdcard/.hoarderfinder_quarantine"
 ALLOWED = ("/sdcard/", "/storage/emulated/", "/storage/self/")
 
 
@@ -31,9 +31,9 @@ def _adb(serial: str | None, *args: str, timeout: int = 600) -> str:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
-        raise AdbError("adb non trovato: installa Android platform-tools e aggiungilo al PATH") from None
+        raise AdbError("adb not found: install Android platform-tools and add it to PATH") from None
     if r.returncode != 0:
-        raise AdbError((r.stderr or r.stdout).strip() or f"adb ha fallito: {' '.join(args)}")
+        raise AdbError((r.stderr or r.stdout).strip() or f"adb failed: {' '.join(args)}")
     return r.stdout
 
 
@@ -50,11 +50,11 @@ def resolve_serial(serial: str | None) -> str:
     devs = devices()
     if serial:
         if serial not in devs:
-            raise AdbError(f"dispositivo {serial} non trovato/autorizzato (trovati: {devs or 'nessuno'})")
+            raise AdbError(f"Device {serial} not found/authorized (found: {devs or 'none'})")
         return serial
     if len(devs) != 1:
-        raise AdbError("nessun dispositivo autorizzato" if not devs else
-                       f"più dispositivi collegati, specifica il seriale: {', '.join(devs)}")
+        raise AdbError("No authorized device found" if not devs else
+                       f"Multiple devices connected; specify a serial: {', '.join(devs)}")
     return devs[0]
 
 
@@ -93,19 +93,19 @@ def scan(serial: str | None = None, roots=None, *, large_mb: int = 500, old_days
             mtimes[path] = st.st_mtime
             _classify(path, posixpath.basename(path), st, cache, large_mb, old_days, now, add)
             if path in items and items[path].category == "Cache":
-                items[path].reason = "Miniature/cache sul telefono"
+                items[path].reason = "Thumbnail/cache on device"
             if duplicates and st.st_size > 0:
                 by_size.setdefault(st.st_size, []).append(path)
 
     if duplicates:
-        for it in _duplicates(serial, by_size):
+        for it in _duplicates(serial, by_size, mtimes):
             add(it)
     for it in items.values():
         it.last_used = mtimes.get(it.path, now)
     return sorted(items.values(), key=lambda i: i.size, reverse=True)
 
 
-def _duplicates(serial, by_size):
+def _duplicates(serial, by_size, mtimes):
     for size, paths in by_size.items():
         if len(paths) < 2:
             continue
@@ -118,9 +118,9 @@ def _duplicates(serial, by_size):
                 if p:
                     sums.setdefault(h, []).append(p)
         for same in sums.values():
-            same.sort()
+            same.sort(key=lambda path: (mtimes.get(path, float("inf")), path))
             for dup in same[1:]:
-                yield Item(dup, size, "Duplicati", f"Copia identica di {same[0]}", REVIEW)
+                yield Item(dup, size, "Duplicates", f"Identical copy of {same[0]}", REVIEW)
 
 
 def delete(items, serial: str, *, mode: str = "quarantine") -> Result:
@@ -132,7 +132,7 @@ def delete(items, serial: str, *, mode: str = "quarantine") -> Result:
         p = it.path
         try:
             if not is_allowed(p):
-                raise PermissionError("percorso protetto")
+                raise PermissionError("Protected path")
             if mode == "permanent":
                 _sh(serial, f"rm -rf -- {shlex.quote(p)}")
             else:
@@ -152,7 +152,7 @@ def delete(items, serial: str, *, mode: str = "quarantine") -> Result:
 def move_back(serial: str, stored: str, orig: str) -> None:
     exists = _sh(serial, f"test -e {shlex.quote(orig)} && echo yes || true").strip()
     if exists:
-        raise FileExistsError(f"esiste già: {orig}")
+        raise FileExistsError(f"Already exists: {orig}")
     _sh(serial, f"mkdir -p {shlex.quote(posixpath.dirname(orig))} && mv -- {shlex.quote(stored)} {shlex.quote(orig)}"
                 f" && rmdir {shlex.quote(posixpath.dirname(stored))}")
 
