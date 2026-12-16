@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import shutil
+import sys
 import unittest
 
 from cleanfinder.deleter import delete_paths
@@ -53,7 +54,8 @@ class Tests(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.d}/w/a.tmp"))
         self.assertEqual(len(q.read_journal()), 1)
         q.restore("last")
-        self.assertEqual(open(f"{self.d}/w/a.tmp", "rb").read(), b"abc")
+        with open(f"{self.d}/w/a.tmp", "rb") as f:
+            self.assertEqual(f.read(), b"abc")
         delete_paths([f"{self.d}/w/a.tmp"])
         self.assertEqual(q.purge(older_than_days=0), 3)
         self.assertEqual(q.read_journal(), [])
@@ -91,7 +93,7 @@ esac
 """
 
 
-@unittest.skipIf(os.name == "nt", "fake adb needs a POSIX shell")
+@unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "fake adb needs GNU coreutils")
 class AndroidTests(unittest.TestCase):
     def setUp(self):
         from cleanfinder import android
