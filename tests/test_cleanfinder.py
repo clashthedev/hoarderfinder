@@ -4,6 +4,8 @@ import time
 import unittest
 
 from cleanfinder.deleter import delete_paths
+from cleanfinder import quarantine as q
+from cleanfinder.insights import enrich
 from cleanfinder.scanner import is_protected, scan
 
 
@@ -42,6 +44,31 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.freed, 5)
         self.assertFalse(os.path.exists(f"{self.d}/dir"))
         self.assertEqual(r.errors, [])
+
+    def test_quarantine_undo_and_purge(self):
+        os.environ["CLEANFINDER_HOME"] = self.d + "/home"
+        touch(f"{self.d}/w/a.tmp", b"abc")
+        r = delete_paths([f"{self.d}/w/a.tmp"])
+        self.assertFalse(os.path.exists(f"{self.d}/w/a.tmp"))
+        self.assertEqual(len(q.read_journal()), 1)
+        q.restore("last")
+        self.assertEqual(open(f"{self.d}/w/a.tmp", "rb").read(), b"abc")
+        delete_paths([f"{self.d}/w/a.tmp"])
+        self.assertEqual(q.purge(older_than_days=0), 3)
+        self.assertEqual(q.read_journal(), [])
+
+    def test_score_prefers_old_unused(self):
+        touch(f"{self.d}/new.tmp", b"x", 1)
+        touch(f"{self.d}/old.tmp", b"x", 700)
+        items = scan([self.d], duplicates=False)
+        enrich(items)
+        sc = {os.path.basename(i.path): i.score for i in items}
+        self.assertGreater(sc["old.tmp"], sc["new.tmp"])
+
+    def test_never_enters_git_dirs(self):
+        os.makedirs(f"{self.d}/repo/.git/refs/tags")
+        touch(f"{self.d}/repo/.git/x.tmp")
+        self.assertEqual(scan([self.d]), [])
 
     def test_protected(self):
         self.assertTrue(is_protected(os.path.expanduser("~")))

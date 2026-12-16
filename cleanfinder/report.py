@@ -21,8 +21,9 @@ def build_html(items) -> str:
                    f"{human(sum(i.size for i in its))}</summary><table>")
         for i in its:
             d = html.escape(os.path.dirname(i.path))
-            out.append(f"<tr><td align=right>{human(i.size)}</td><td class={i.safety}>{i.safety}</td>"
+            out.append(f"<tr><td align=right>{human(i.size)}</td><td class={i.safety}>{i.safety} {i.score}/100</td>"
                        f"<td>{html.escape(os.path.basename(i.path))}</td><td><small>{d}</small></td>"
-                       f"<td><small>{html.escape(i.reason)}</small></td><td>{"🔒 admin" if i.needs_admin else ""}</td></tr>")
+                       f"<td><small>{html.escape(i.reason)}</small></td>"
+                       f"<td><small>{html.escape('; '.join(i.hints))}</small></td><td>{"🔒 admin" if i.needs_admin else ""}</td></tr>")
         out.append("</table></details>")
     return "\n".join(out)

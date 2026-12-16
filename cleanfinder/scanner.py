@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
@@ -21,6 +21,7 @@ ARTIFACT_DIRS = {
     ".gradle": "Cache Gradle",
     ".tox": "Ambienti tox",
 }
+VCS_DIRS = {".git", ".hg", ".svn"}
 TEMP_EXT = {".tmp", ".temp", ".bak", ".old", ".swp", ".crdownload", ".part"}
 TEMP_NAMES = {"thumbs.db", ".ds_store", "desktop.ini"}
 LOG_EXT = {".log"}
@@ -35,6 +36,12 @@ class Item:
     reason: str
     safety: str  # SAFE or REVIEW
     needs_admin: bool = False  # parent folder not writable by current user
+    last_used: float | None = None
+    last_app: str | None = None
+    source_url: str | None = None
+    git_state: str | None = None
+    score: int = 0  # 0-100, higher = safer to delete
+    hints: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -54,7 +61,7 @@ def protected_roots() -> list[Path]:
 
 def is_protected(path: str | Path) -> bool:
     p = Path(os.path.abspath(path))
-    if p == Path(p.anchor) or p == Path.home():
+    if p == Path(p.anchor) or p == Path.home() or ".cleanfinder" in p.parts:
         return True
     return any(p == r or r in p.parents for r in protected_roots())
 
@@ -105,6 +112,9 @@ def scan(
             for d in dirnames:
                 full = os.path.join(dirpath, d)
                 if os.path.islink(full):
+                    continue
+                if d in VCS_DIRS:
+                    had_artifact = True  # never look inside, never call the parent empty
                     continue
                 if d in ARTIFACT_DIRS:
                     add(Item(full, dir_size(full), "Artefatti di build/cache",

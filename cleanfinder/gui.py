@@ -4,11 +4,13 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .cli import human
 from .deleter import delete_paths
+from .insights import enrich
 from .privileges import is_admin, relaunch_elevated
 from .scanner import SAFE, default_roots, scan
 
@@ -35,7 +37,7 @@ class App(tk.Tk):
         self.items = []          # list[Item]
         self.checked = {}        # path -> bool (False = excluded from deletion)
         self.node_item = {}      # tree iid -> Item (leaves only)
-        self.permanent = tk.BooleanVar(value=False)
+        self.mode = tk.StringVar(value="quarantine")
         self.view = tk.StringVar(value="category")
 
         top = ttk.Frame(self)
@@ -55,11 +57,11 @@ class App(tk.Tk):
         ttk.Button(bar, text="Seleziona solo 'safe'", command=lambda: self.preset(True)).pack(side="right")
         ttk.Button(bar, text="Escludi tutto", command=lambda: self.preset(False)).pack(side="right", padx=6)
 
-        cols = ("size", "safety", "reason", "path")
+        cols = ("size", "score", "used", "reason", "path")
         self.tree = ttk.Treeview(self, columns=cols, selectmode="browse")
         self.tree.heading("#0", text="Elemento  (clic sulla casella per includere/escludere)")
-        for c, t, w in (("size", "Dimensione", 90), ("safety", "Sicurezza", 70),
-                        ("reason", "Motivo", 230), ("path", "Posizione", 420)):
+        for c, t, w in (("size", "Dimensione", 90), ("score", "Cancellabilità", 90), ("used", "Ultimo uso", 150),
+                        ("reason", "Motivo", 200), ("path", "Posizione", 400)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="e" if c == "size" else "w")
         self.tree.column("#0", width=300)
@@ -68,6 +70,7 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y", pady=6)
         self.tree.pack(fill="both", expand=True, padx=(8, 0), pady=6)
         self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", self.on_double)
         self.tree.bind("<Button-3>", self.on_menu)
         self.tree.bind("<Button-2>", self.on_menu)
@@ -79,14 +82,59 @@ class App(tk.Tk):
         self.status.pack(side="left")
         self.del_btn = ttk.Button(bot, text="Cancella selezionati", command=self.delete)
         self.del_btn.pack(side="right")
-        ttk.Checkbutton(bot, text="Definitivo (non usare il cestino)",
-                        variable=self.permanent).pack(side="right", padx=10)
+        for t, v in (("Definitivo", "permanent"), ("Cestino OS", "trash"), ("Quarantena (annullabile)", "quarantine")):
+            ttk.Radiobutton(bot, text=t, value=v, variable=self.mode).pack(side="right", padx=4)
+        ttk.Button(bot, text="Ripristina…", command=self.restore_dialog).pack(side="right", padx=10)
 
     def elevate(self):
         if relaunch_elevated(["--gui"]):
             self.destroy()
         else:
             messagebox.showerror("Errore", "Impossibile ottenere i privilegi di amministratore.")
+
+    @staticmethod
+    def used_text(i):
+        if not i.last_used:
+            return ""
+        return time.strftime("%Y-%m-%d", time.localtime(i.last_used)) + (f" · {i.last_app}" if i.last_app else "")
+
+    def on_select(self, _):
+        sel = self.tree.selection()
+        if sel and sel[0] in self.node_item:
+            i = self.node_item[sel[0]]
+            self.status.config(text=f"Perché {i.score}/100: " + ("; ".join(i.hints) or i.reason))
+
+    def restore_dialog(self):
+        from . import quarantine as q
+        win = tk.Toplevel(self)
+        win.title("Quarantena — ripristina")
+        lb = tk.Listbox(win, width=110, height=15, selectmode="extended")
+        lb.pack(fill="both", expand=True, padx=8, pady=8)
+        entries = []
+
+        def load():
+            entries[:] = q.read_journal()
+            lb.delete(0, "end")
+            for e in entries:
+                lb.insert("end", f"{time.strftime('%Y-%m-%d', time.localtime(e['ts']))}  {human(e['size']):>9}  {e['orig']}")
+
+        def do_restore():
+            for idx in lb.curselection():
+                try:
+                    q.restore(entries[idx]["id"])
+                except Exception as ex:
+                    messagebox.showerror("Errore", str(ex), parent=win)
+            load()
+
+        def do_purge():
+            self.status.config(text=f"Liberati {human(q.purge())} dalla quarantena scaduta.")
+            load()
+
+        row = ttk.Frame(win)
+        row.pack(pady=6)
+        ttk.Button(row, text="Ripristina selezionati", command=do_restore).pack(side="left", padx=6)
+        ttk.Button(row, text="Svuota scaduti (>30 gg)", command=do_purge).pack(side="left", padx=6)
+        load()
 
     def _roots_text(self):
         return "Cartelle analizzate: " + ", ".join(self.roots)
@@ -105,6 +153,8 @@ class App(tk.Tk):
 
     def _scan(self):
         items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
+        self.after(0, self.status.config, {"text": "Raccolta informazioni su utilizzo e provenienza…"})
+        enrich(items)
         self.after(0, self._done, items)
 
     def _done(self, items):
@@ -128,10 +178,10 @@ class App(tk.Tk):
             label = key if self.view.get() == "category" else os.path.basename(key) or key
             where = "" if self.view.get() == "category" else key
             g = self.tree.insert("", "end", text=f"{OFF} {label}  ({len(its)})",
-                                 values=(human(sum(x.size for x in its)), "", "", where), open=False)
+                                 values=(human(sum(x.size for x in its)), "", "", "", where), open=False)
             for i in its:
                 iid = self.tree.insert(g, "end", text=f"{OFF} {os.path.basename(i.path)}",
-                                       values=(human(i.size), i.safety, i.reason + (" 🔒 richiede admin" if i.needs_admin else ""), i.path))
+                                       values=(human(i.size), f"{i.score}/100", self.used_text(i), i.reason + (" 🔒 richiede admin" if i.needs_admin else ""), i.path))
                 self.node_item[iid] = i
             self.refresh_group(g)
         self.update_status()
@@ -214,14 +264,16 @@ class App(tk.Tk):
         if not sel:
             messagebox.showinfo("CleanFinder", "Nessun elemento selezionato.")
             return
-        perm = self.permanent.get()
+        mode = self.mode.get()
+        perm = mode == "permanent"
         msg = f"Cancellare {len(sel)} elementi ({human(sum(i.size for i in sel))}) " + \
-              ("DEFINITIVAMENTE?\nNon sarà recuperabile." if perm else "spostandoli nel cestino?")
+              {"permanent": "DEFINITIVAMENTE?\nNon sarà recuperabile.", "trash": "spostandoli nel cestino?",
+                "quarantine": "spostandoli in quarantena (ripristinabili per 30 giorni)?"}[mode]
         if any(i.safety != SAFE for i in sel):
             msg += "\n\nAttenzione: la selezione include elementi da rivedere (non 'safe')."
         if not messagebox.askyesno("Conferma", msg, icon="warning"):
             return
-        r = delete_paths([i.path for i in sel], permanent=perm)
+        r = delete_paths([i.path for i in sel], mode=mode)
         done = set(r.deleted)
         self.items = [i for i in self.items if i.path not in done]
         self.render()

@@ -4,10 +4,12 @@ import argparse
 import fnmatch
 import json
 import sys
+import time
 from collections import defaultdict
 
 from .deleter import delete_paths
 from .privileges import is_admin, relaunch_elevated
+from .insights import enrich
 from .scanner import SAFE, default_roots, scan
 
 
@@ -23,7 +25,7 @@ def review(items):
     print("\nRevisione: invio = includi, 'n' = escludi, 'a' = includi tutti i restanti, 'q' = annulla tutto")
     kept = []
     for n, i in enumerate(items):
-        ans = input(f"[{n + 1}/{len(items)}] {human(i.size):>9} {i.category}\n    {i.path}\n    ({i.reason}) > ").strip().lower()
+        ans = input(f"[{n + 1}/{len(items)}] {human(i.size):>9} {i.category} — punteggio {i.score}/100\n    {i.path}\n    {fmt_usage(i)}\n    {'; '.join(i.hints)}\n    ({i.reason}) > ").strip().lower()
         if ans == "q":
             return []
         if ans == "a":
@@ -31,6 +33,32 @@ def review(items):
         if ans != "n":
             kept.append(i)
     return kept
+
+
+def quarantine_cmds(a) -> int:
+    from . import quarantine as q
+    if a.undo:
+        try:
+            print("Ripristinato:", q.restore(a.undo))
+        except (KeyError, FileExistsError) as e:
+            print("Errore:", e, file=sys.stderr)
+            return 1
+    if a.purge:
+        print(f"Liberati {human(q.purge())} dalla quarantena scaduta.")
+    if a.undo_list:
+        for e in q.read_journal():
+            print(f"{e['id']}  {human(e['size']):>9}  {time.strftime('%Y-%m-%d', time.localtime(e['ts']))}  {e['orig']}")
+    return 0
+
+
+def fmt_usage(i) -> str:
+    bits = []
+    if i.last_used:
+        bits.append("ultimo uso " + time.strftime("%Y-%m-%d", time.localtime(i.last_used)) +
+                    (f" ({i.last_app})" if i.last_app else ""))
+    if i.source_url:
+        bits.append("da " + i.source_url)
+    return " · ".join(bits)
 
 
 def main(argv=None) -> int:
@@ -49,9 +77,17 @@ def main(argv=None) -> int:
     ap.add_argument("--elevate", action="store_true",
                     help="riavvia con privilegi di amministratore/root (il sistema chiede la password)")
     ap.add_argument("--delete", choices=["safe", "all"], help="cancella gli elementi 'safe' o tutti (chiede conferma)")
-    ap.add_argument("--permanent", action="store_true", help="cancellazione definitiva invece del cestino")
+    ap.add_argument("--mode", choices=["quarantine", "trash", "permanent"], default="quarantine",
+                    help="quarantine (default, annullabile per 30 gg), trash (cestino OS) o permanent")
+    ap.add_argument("--permanent", action="store_true", help="alias di --mode permanent")
+    ap.add_argument("--undo", metavar="ID", help="ripristina dalla quarantena un elemento (ID o 'last')")
+    ap.add_argument("--undo-list", action="store_true", help="elenca gli elementi in quarantena")
+    ap.add_argument("--purge", action="store_true", help="elimina definitivamente dalla quarantena gli elementi più vecchi di 30 giorni")
     ap.add_argument("-y", "--yes", action="store_true", help="non chiedere conferma")
     a = ap.parse_args(argv)
+
+    if a.undo_list or a.undo or a.purge:
+        return quarantine_cmds(a)
 
     if a.elevate and not is_admin():
         passthru = [x for x in (argv if argv is not None else sys.argv[1:]) if x != "--elevate"]
@@ -68,6 +104,7 @@ def main(argv=None) -> int:
 
     items = scan(a.paths or default_roots(), large_mb=a.large_mb, old_days=a.old_days,
                  duplicates=not a.no_duplicates)
+    enrich(items)
     items = [i for i in items if not any(fnmatch.fnmatch(i.path, g) for g in a.exclude)]
     if a.html:
         from .report import build_html
@@ -83,7 +120,10 @@ def main(argv=None) -> int:
         for cat, its in sorted(groups.items(), key=lambda kv: -sum(i.size for i in kv[1])):
             print(f"\n== {cat}: {len(its)} elementi, {human(sum(i.size for i in its))}")
             for i in its[:10]:
-                print(f"  [{i.safety:6}] {human(i.size):>9}  {i.path}")
+                print(f"  [{i.safety:6}] {i.score:3}/100 {human(i.size):>9}  {i.path}")
+                for h in [fmt_usage(i), *i.hints]:
+                    if h:
+                        print(f"             ↳ {h}")
             if len(its) > 10:
                 print(f"  ... e altri {len(its) - 10}")
         print(f"\nTotale recuperabile: {human(sum(i.size for i in items))} in {len(items)} elementi")
@@ -101,14 +141,16 @@ def main(argv=None) -> int:
         if not sel:
             print("Niente da cancellare.")
             return 0
-        mode = "DEFINITIVAMENTE" if a.permanent else "nel cestino"
+        mode_ = "permanent" if a.permanent else a.mode
+        mode = {"permanent": "DEFINITIVAMENTE", "trash": "nel cestino",
+                "quarantine": "in quarantena (annullabile con --undo per 30 giorni)"}[mode_]
         print(f"\nStai per cancellare {len(sel)} elementi ({human(sum(i.size for i in sel))}) {mode}.")
         if not a.yes and input("Confermi? [s/N] ").strip().lower() not in ("s", "y"):
             print("Annullato.")
             return 1
         if not is_admin() and any(i.needs_admin for i in sel):
             print("Alcuni elementi richiedono privilegi di amministratore e probabilmente falliranno (usa --elevate).")
-        r = delete_paths([i.path for i in sel], permanent=a.permanent)
+        r = delete_paths([i.path for i in sel], mode=mode_)
         print(f"Cancellati {len(r.deleted)} elementi, liberati {human(r.freed)}.")
         for p, e in r.errors:
             print(f"  errore: {p}: {e}", file=sys.stderr)

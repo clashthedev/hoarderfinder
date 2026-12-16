@@ -10,6 +10,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .quarantine import quarantine
 from .scanner import is_protected
 
 
@@ -73,7 +74,10 @@ def _size(path: str) -> int:
     return os.lstat(path).st_size
 
 
-def delete_paths(paths, *, permanent: bool = False) -> Result:
+def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") -> Result:
+    """mode: 'quarantine' (undoable, default), 'trash' (OS bin) or 'permanent'."""
+    if permanent:
+        mode = "permanent"
     res = Result()
     for p in paths:
         try:
@@ -82,13 +86,15 @@ def delete_paths(paths, *, permanent: bool = False) -> Result:
             if not os.path.lexists(p):
                 raise FileNotFoundError("non esiste più")
             size = _size(p)
-            if permanent:
+            if mode == "permanent":
                 if os.path.isdir(p) and not os.path.islink(p):
                     shutil.rmtree(p)
                 else:
                     os.remove(p)
-            else:
+            elif mode == "trash":
                 move_to_trash(p)
+            else:
+                quarantine(p, size)
             res.freed += size
             res.deleted.append(p)
         except PermissionError as e:
