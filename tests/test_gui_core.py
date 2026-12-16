@@ -40,9 +40,9 @@ class GuiCoreTests(unittest.TestCase):
         ctl.cancel()
         _, res = local_scan([self.root], Config(), control=ctl, record=True, db_path=self.db)
         self.assertEqual(res.status, "cancelled")
-        items, res2 = local_scan([self.root], Config(), record=True, resume=res.scan_id, db_path=self.db)
+        _, res2 = local_scan([self.root], Config(), record=True, resume=res.scan_id, db_path=self.db)
         self.assertEqual(res2.status, "complete")
-        self.assertEqual(len(items), 5)
+        self.assertEqual(len(res2.records), 5)
 
     def test_no_record_leaves_no_db(self):
         self.write("a.bin")
