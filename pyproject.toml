@@ -8,9 +8,26 @@ version = "0.1.0"
 description = "Cross-platform tool to find, classify and delete unneeded files"
 requires-python = ">=3.9"
 readme = "README.md"
+license = { file = "LICENSE" }
+keywords = ["disk-cleanup", "duplicates", "large-files", "cleanup"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Filesystems",
+    "Topic :: Utilities",
+]
 
 [project.scripts]
 hoarderfinder = "hoarderfinder.cli:main"
+
+[project.gui-scripts]
+hoarderfinder-gui = "hoarderfinder.gui:run"
+
+[project.urls]
+Homepage = "https://github.com/clashthedev/hoarderfinder"
+Issues = "https://github.com/clashthedev/hoarderfinder/issues"
 
 [tool.setuptools]
 packages = ["hoarderfinder"]
