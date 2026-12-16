@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from .cli import human
+from .deleter import delete_paths
+from .privileges import is_admin, relaunch_elevated
+from .scanner import SAFE, default_roots, scan
+
+ON, OFF = "☑", "☐"
+
+
+def open_location(path: str) -> None:
+    """Open the folder containing path in the OS file manager."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    if sys.platform == "win32":
+        os.startfile(folder)  # noqa
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", folder])
+    else:
+        subprocess.Popen(["xdg-open", folder])
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("CleanFinder")
+        self.geometry("1100x650")
+        self.roots = default_roots()
+        self.items = []          # list[Item]
+        self.checked = {}        # path -> bool (False = excluded from deletion)
+        self.node_item = {}      # tree iid -> Item (leaves only)
+        self.permanent = tk.BooleanVar(value=False)
+        self.view = tk.StringVar(value="category")
+
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=6)
+        self.lbl = ttk.Label(top, text=self._roots_text(), wraplength=700)
+        self.lbl.pack(side="left")
+        ttk.Button(top, text="Analizza", command=self.start_scan).pack(side="right")
+        ttk.Button(top, text="Aggiungi cartella…", command=self.add_root).pack(side="right", padx=6)
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=8)
+        ttk.Label(bar, text="Raggruppa per:").pack(side="left")
+        for t, v in (("Categoria", "category"), ("Cartella", "folder")):
+            ttk.Radiobutton(bar, text=t, value=v, variable=self.view, command=self.render).pack(side="left", padx=4)
+        if not is_admin():
+            ttk.Button(bar, text="🔒 Riavvia come amministratore", command=self.elevate).pack(side="left", padx=12)
+        ttk.Button(bar, text="Seleziona solo 'safe'", command=lambda: self.preset(True)).pack(side="right")
+        ttk.Button(bar, text="Escludi tutto", command=lambda: self.preset(False)).pack(side="right", padx=6)
+
+        cols = ("size", "safety", "reason", "path")
+        self.tree = ttk.Treeview(self, columns=cols, selectmode="browse")
+        self.tree.heading("#0", text="Elemento  (clic sulla casella per includere/escludere)")
+        for c, t, w in (("size", "Dimensione", 90), ("safety", "Sicurezza", 70),
+                        ("reason", "Motivo", 230), ("path", "Posizione", 420)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="e" if c == "size" else "w")
+        self.tree.column("#0", width=300)
+        sb = ttk.Scrollbar(self, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", pady=6)
+        self.tree.pack(fill="both", expand=True, padx=(8, 0), pady=6)
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<Double-1>", self.on_double)
+        self.tree.bind("<Button-3>", self.on_menu)
+        self.tree.bind("<Button-2>", self.on_menu)
+        self.menu = tk.Menu(self, tearoff=0)
+
+        bot = ttk.Frame(self)
+        bot.pack(fill="x", side="bottom", padx=8, pady=6)
+        self.status = ttk.Label(bot, text="Pronto.")
+        self.status.pack(side="left")
+        self.del_btn = ttk.Button(bot, text="Cancella selezionati", command=self.delete)
+        self.del_btn.pack(side="right")
+        ttk.Checkbutton(bot, text="Definitivo (non usare il cestino)",
+                        variable=self.permanent).pack(side="right", padx=10)
+
+    def elevate(self):
+        if relaunch_elevated(["--gui"]):
+            self.destroy()
+        else:
+            messagebox.showerror("Errore", "Impossibile ottenere i privilegi di amministratore.")
+
+    def _roots_text(self):
+        return "Cartelle analizzate: " + ", ".join(self.roots)
+
+    def add_root(self):
+        d = filedialog.askdirectory()
+        if d and d not in self.roots:
+            self.roots.append(d)
+            self.lbl.config(text=self._roots_text())
+
+    # ---- scan ----
+    def start_scan(self):
+        self.status.config(text="Analisi in corso…")
+        self.tree.delete(*self.tree.get_children())
+        threading.Thread(target=self._scan, daemon=True).start()
+
+    def _scan(self):
+        items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
+        self.after(0, self._done, items)
+
+    def _done(self, items):
+        self.items = items
+        self.checked = {i.path: i.safety == SAFE for i in items}
+        self.render()
+
+    def preset(self, safe_only: bool):
+        self.checked = {i.path: (i.safety == SAFE if safe_only else False) for i in self.items}
+        self.render()
+
+    # ---- rendering ----
+    def render(self):
+        self.tree.delete(*self.tree.get_children())
+        self.node_item = {}
+        groups = {}
+        for i in self.items:
+            key = i.category if self.view.get() == "category" else (os.path.dirname(i.path) or i.path)
+            groups.setdefault(key, []).append(i)
+        for key, its in sorted(groups.items(), key=lambda kv: -sum(x.size for x in kv[1])):
+            label = key if self.view.get() == "category" else os.path.basename(key) or key
+            where = "" if self.view.get() == "category" else key
+            g = self.tree.insert("", "end", text=f"{OFF} {label}  ({len(its)})",
+                                 values=(human(sum(x.size for x in its)), "", "", where), open=False)
+            for i in its:
+                iid = self.tree.insert(g, "end", text=f"{OFF} {os.path.basename(i.path)}",
+                                       values=(human(i.size), i.safety, i.reason + (" 🔒 richiede admin" if i.needs_admin else ""), i.path))
+                self.node_item[iid] = i
+            self.refresh_group(g)
+        self.update_status()
+
+    def refresh_leaf(self, iid):
+        i = self.node_item[iid]
+        self.tree.item(iid, text=f"{ON if self.checked[i.path] else OFF} {os.path.basename(i.path)}")
+
+    def refresh_group(self, g):
+        kids = self.tree.get_children(g)
+        for k in kids:
+            self.refresh_leaf(k)
+        n = sum(self.checked[self.node_item[k].path] for k in kids)
+        mark = ON if n == len(kids) else (OFF if n == 0 else "◩")
+        txt = self.tree.item(g, "text")[2:]
+        self.tree.item(g, text=f"{mark} {txt}")
+
+    def selected(self):
+        return [i for i in self.items if self.checked.get(i.path)]
+
+    def update_status(self):
+        sel = self.selected()
+        total = sum(i.size for i in self.items)
+        self.status.config(text=f"Trovati {len(self.items)} elementi ({human(total)}) — "
+                                f"selezionati per l'eliminazione: {len(sel)} ({human(sum(i.size for i in sel))})")
+        self.del_btn.config(text=f"Cancella selezionati ({len(sel)})")
+
+    # ---- interaction ----
+    def on_click(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if not iid or self.tree.identify_region(ev.x, ev.y) != "tree" \
+                or "indicator" in self.tree.identify_element(ev.x, ev.y):
+            return
+        if iid in self.node_item:
+            p = self.node_item[iid].path
+            self.checked[p] = not self.checked[p]
+            self.refresh_group(self.tree.parent(iid))
+        else:
+            kids = self.tree.get_children(iid)
+            new = not all(self.checked[self.node_item[k].path] for k in kids)
+            for k in kids:
+                self.checked[self.node_item[k].path] = new
+            self.refresh_group(iid)
+        self.update_status()
+        return "break"
+
+    def on_double(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if iid in self.node_item:
+            self.reveal(self.node_item[iid].path)
+            return "break"
+
+    def on_menu(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if iid not in self.node_item:
+            return
+        self.tree.selection_set(iid)
+        i = self.node_item[iid]
+        self.menu.delete(0, "end")
+        self.menu.add_command(label="Apri cartella contenitore", command=lambda: self.reveal(i.path))
+        self.menu.add_command(label="Escludi dall'eliminazione" if self.checked[i.path] else "Includi nell'eliminazione",
+                              command=lambda: self.toggle(iid))
+        self.menu.tk_popup(ev.x_root, ev.y_root)
+
+    def toggle(self, iid):
+        p = self.node_item[iid].path
+        self.checked[p] = not self.checked[p]
+        self.refresh_group(self.tree.parent(iid))
+        self.update_status()
+
+    def reveal(self, path):
+        try:
+            open_location(path)
+        except Exception as e:
+            messagebox.showerror("Errore", str(e))
+
+    # ---- delete ----
+    def delete(self):
+        sel = self.selected()
+        if not sel:
+            messagebox.showinfo("CleanFinder", "Nessun elemento selezionato.")
+            return
+        perm = self.permanent.get()
+        msg = f"Cancellare {len(sel)} elementi ({human(sum(i.size for i in sel))}) " + \
+              ("DEFINITIVAMENTE?\nNon sarà recuperabile." if perm else "spostandoli nel cestino?")
+        if any(i.safety != SAFE for i in sel):
+            msg += "\n\nAttenzione: la selezione include elementi da rivedere (non 'safe')."
+        if not messagebox.askyesno("Conferma", msg, icon="warning"):
+            return
+        r = delete_paths([i.path for i in sel], permanent=perm)
+        done = set(r.deleted)
+        self.items = [i for i in self.items if i.path not in done]
+        self.render()
+        text = f"Liberati {human(r.freed)}."
+        if r.errors:
+            messagebox.showwarning("Errori", "\n".join(f"{p}: {e}" for p, e in r.errors[:15]))
+            if r.denied and not is_admin() and messagebox.askyesno(
+                    "Privilegi", f"{len(r.denied)} elementi richiedono i diritti di amministratore.\nRiavviare come amministratore?"):
+                self.elevate()
+            text += f" Errori: {len(r.errors)}."
+        self.status.config(text=text + " " + self.status.cget("text"))
+
+
+def run():
+    App().mainloop()
