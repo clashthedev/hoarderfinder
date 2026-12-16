@@ -1,14 +1,17 @@
+import ast
 import os
 import tempfile
 import time
 import shutil
 import sys
 import unittest
+from pathlib import Path
 
-from cleanfinder.deleter import delete_paths
-from cleanfinder import quarantine as q
-from cleanfinder.insights import enrich
-from cleanfinder.scanner import is_protected, scan
+from hoarderfinder.deleter import delete_paths
+from hoarderfinder import quarantine as q
+from hoarderfinder.insights import enrich
+from hoarderfinder.report import build_html
+from hoarderfinder.scanner import Item, is_protected, scan
 
 
 def touch(path, data=b"x", age_days=0):
@@ -31,11 +34,11 @@ class Tests(unittest.TestCase):
         touch(f"{self.d}/dup2.bin", b"same-content", 1)
         os.makedirs(f"{self.d}/empty")
         cats = {os.path.basename(i.path): i.category for i in scan([self.d])}
-        self.assertEqual(cats["a.tmp"], "File temporanei")
-        self.assertEqual(cats["old.log"], "Log vecchi")
-        self.assertEqual(cats["node_modules"], "Artefatti di build/cache")
-        self.assertEqual(cats["empty"], "Cartelle vuote")
-        self.assertEqual(cats["dup2.bin"], "Duplicati")
+        self.assertEqual(cats["a.tmp"], "Temporary files")
+        self.assertEqual(cats["old.log"], "Old logs")
+        self.assertEqual(cats["node_modules"], "Build/cache artifacts")
+        self.assertEqual(cats["empty"], "Empty folders")
+        self.assertEqual(cats["dup2.bin"], "Duplicates")
         self.assertNotIn("dup1.bin", cats)
 
     def test_permanent_delete(self):
@@ -48,7 +51,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.errors, [])
 
     def test_quarantine_undo_and_purge(self):
-        os.environ["CLEANFINDER_HOME"] = self.d + "/home"
+        os.environ["HOARDERFINDER_HOME"] = self.d + "/home"
         touch(f"{self.d}/w/a.tmp", b"abc")
         r = delete_paths([f"{self.d}/w/a.tmp"])
         self.assertFalse(os.path.exists(f"{self.d}/w/a.tmp"))
@@ -78,6 +81,16 @@ class Tests(unittest.TestCase):
         r = delete_paths([os.path.expanduser("~")], permanent=True)
         self.assertEqual(len(r.errors), 1)
 
+    def test_html_report_and_python_39_syntax(self):
+        source = (Path(__file__).parents[1] / "hoarderfinder" / "report.py").read_text(encoding="utf-8")
+        for minor in range(9, min(11, sys.version_info.minor) + 1):
+            ast.parse(source, feature_version=(3, minor))
+
+        items = [Item("/tmp/example.tmp", 12, "Temporary files", "Temporary/backup file", "safe")]
+        report = build_html(items)
+        self.assertIn("<title>HoarderFinder</title>", report)
+        self.assertIn("example.tmp", report)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -96,7 +109,7 @@ esac
 @unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "fake adb needs GNU coreutils")
 class AndroidTests(unittest.TestCase):
     def setUp(self):
-        from cleanfinder import android
+        from hoarderfinder import android
         self.android = android
         self.d = tempfile.mkdtemp(prefix="cf_adb_")
         os.makedirs(f"{self.d}/bin")
@@ -104,9 +117,9 @@ class AndroidTests(unittest.TestCase):
             f.write(FAKE_ADB)
         os.chmod(f"{self.d}/bin/adb", 0o755)
         os.makedirs(f"{self.d}/sd/Download")
-        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_SDCARD", "CLEANFINDER_HOME")}
+        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_SDCARD", "HOARDERFINDER_HOME")}
         os.environ.update(PATH=f"{self.d}/bin:" + os.environ["PATH"], FAKE_SDCARD=f"{self.d}/sd",
-                          CLEANFINDER_HOME=f"{self.d}/home")
+                          HOARDERFINDER_HOME=f"{self.d}/home")
 
     def tearDown(self):
         for k, v in self.env.items():
@@ -115,12 +128,13 @@ class AndroidTests(unittest.TestCase):
 
     def test_scan_delete_undo(self):
         touch(f"{self.d}/sd/Download/x.crdownload", b"abc")
-        touch(f"{self.d}/sd/Download/d1.bin", b"same")
-        touch(f"{self.d}/sd/Download/d2.bin", b"same")
+        touch(f"{self.d}/sd/Download/z_older.bin", b"same", age_days=10)
+        touch(f"{self.d}/sd/Download/a_newer.bin", b"same", age_days=1)
         items = self.android.scan()
         cats = {os.path.basename(i.path): i.category for i in items}
-        self.assertEqual(cats["x.crdownload"], "File temporanei")
-        self.assertEqual(list(cats.values()).count("Duplicati"), 1)
+        self.assertEqual(cats["x.crdownload"], "Temporary files")
+        self.assertEqual(cats["a_newer.bin"], "Duplicates")
+        self.assertNotIn("z_older.bin", cats)
         r = self.android.delete([i for i in items if i.path.endswith("x.crdownload")], "FAKE1")
         self.assertEqual(r.errors, [])
         self.assertFalse(os.path.exists(f"{self.d}/sd/Download/x.crdownload"))
@@ -128,7 +142,7 @@ class AndroidTests(unittest.TestCase):
         self.assertTrue(os.path.exists(f"{self.d}/sd/Download/x.crdownload"))
 
     def test_refuses_system_paths(self):
-        from cleanfinder.scanner import Item
+        from hoarderfinder.scanner import Item
         r = self.android.delete([Item("/system/bin/sh", 1, "x", "x", "safe")], "FAKE1")
         self.assertEqual(len(r.errors), 1)
         self.assertFalse(self.android.is_allowed("/sdcard/../data/x"))
@@ -162,7 +176,7 @@ elif a[0] == "purge": shutil.rmtree(loc(a[1]))
 class RemoteTests(unittest.TestCase):
     def setUp(self):
         import sys
-        from cleanfinder import remote
+        from hoarderfinder import remote
         self.remote = remote
         self.d = tempfile.mkdtemp(prefix="cf_rc_")
         os.makedirs(f"{self.d}/bin")
@@ -170,10 +184,10 @@ class RemoteTests(unittest.TestCase):
             f.write(FAKE_RCLONE.replace("#!PYTHON", "#!" + sys.executable))
         os.chmod(f"{self.d}/bin/rclone", 0o755)
         os.makedirs(f"{self.d}/r/share")
-        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_REMOTE", "CLEANFINDER_HOME", "CLEANFINDER_READONLY")}
+        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_REMOTE", "HOARDERFINDER_HOME", "HOARDERFINDER_READONLY")}
         os.environ.update(PATH=f"{self.d}/bin:" + os.environ["PATH"], FAKE_REMOTE=f"{self.d}/r",
-                          CLEANFINDER_HOME=f"{self.d}/home")
-        os.environ.pop("CLEANFINDER_READONLY", None)
+                          HOARDERFINDER_HOME=f"{self.d}/home")
+        os.environ.pop("HOARDERFINDER_READONLY", None)
 
     def tearDown(self):
         for k, v in self.env.items():
@@ -181,19 +195,19 @@ class RemoteTests(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_scan_quarantine_restore_audit_readonly(self):
-        from cleanfinder import audit
+        from hoarderfinder import audit
         touch(f"{self.d}/r/share/a.tmp", b"abc")
         touch(f"{self.d}/r/share/d1.bin", b"same")
         touch(f"{self.d}/r/share/sub/d2.bin", b"same")
         items = self.remote.scan("fake:share")
         cats = [i.category for i in items]
-        self.assertIn("File temporanei", cats)
-        self.assertEqual(cats.count("Duplicati"), 1)
+        self.assertIn("Temporary files", cats)
+        self.assertEqual(cats.count("Duplicates"), 1)
         tmp = [i for i in items if i.path.endswith("a.tmp")]
-        os.environ["CLEANFINDER_READONLY"] = "1"
+        os.environ["HOARDERFINDER_READONLY"] = "1"
         with self.assertRaises(PermissionError):
             self.remote.delete(tmp, "fake:share")
-        del os.environ["CLEANFINDER_READONLY"]
+        del os.environ["HOARDERFINDER_READONLY"]
         r = self.remote.delete(tmp, "fake:share")
         self.assertEqual(r.errors, [])
         self.assertFalse(os.path.exists(f"{self.d}/r/share/a.tmp"))
@@ -202,7 +216,7 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(any(e["action"] == "delete" and e["ok"] for e in audit.read()))
 
     def test_refuses_paths_outside_scanned_root(self):
-        from cleanfinder.scanner import Item
+        from hoarderfinder.scanner import Item
         r = self.remote.delete([Item("fake:other/x", 1, "x", "x", "safe"),
                                 Item("other:share/x", 1, "x", "x", "safe")], "fake:share")
         self.assertEqual(len(r.errors), 2)

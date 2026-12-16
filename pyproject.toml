@@ -3,14 +3,14 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cleanfinder"
+name = "hoarderfinder"
 version = "0.1.0"
 description = "Cross-platform tool to find, classify and delete unneeded files"
 requires-python = ">=3.9"
 readme = "README.md"
 
 [project.scripts]
-cleanfinder = "cleanfinder.cli:main"
+hoarderfinder = "hoarderfinder.cli:main"
 
 [tool.setuptools]
-packages = ["cleanfinder"]
+packages = ["hoarderfinder"]

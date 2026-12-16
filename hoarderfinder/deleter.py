@@ -56,7 +56,7 @@ def _trash_windows(path: str) -> None:
     # FO_DELETE, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
     op = FileOp(None, 3, os.path.abspath(path) + "\0", None, 0x40 | 0x10 | 0x400 | 0x4, False, None, None)
     if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) != 0:
-        raise OSError("SHFileOperation fallita")
+        raise OSError("SHFileOperation failed")
 
 
 def move_to_trash(path: str) -> None:
@@ -84,9 +84,9 @@ def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") ->
     for p in paths:
         try:
             if is_protected(p):
-                raise PermissionError("percorso protetto")
+                raise PermissionError("Protected path")
             if not os.path.lexists(p):
-                raise FileNotFoundError("non esiste più")
+                raise FileNotFoundError("No longer exists")
             size = _size(p)
             if mode == "permanent":
                 if os.path.isdir(p) and not os.path.islink(p):
@@ -102,12 +102,12 @@ def delete_paths(paths, *, permanent: bool = False, mode: str = "quarantine") ->
             res.freed += size
             res.deleted.append(p)
         except PermissionError as e:
-            if str(e) == "percorso protetto":
+            if str(e) == "Protected path":
                 res.errors.append((p, str(e)))
             else:
                 res.denied.append(p)
-                audit.log("delete", p, mode=mode, ok=False, error="permessi insufficienti")
-                res.errors.append((p, "permessi insufficienti (servono privilegi di amministratore)"))
+                audit.log("delete", p, mode=mode, ok=False, error="Insufficient permissions")
+                res.errors.append((p, "Insufficient permissions (administrator privileges may be required)"))
         except Exception as e:  # keep going on per-item errors
             res.errors.append((p, str(e)))
     return res

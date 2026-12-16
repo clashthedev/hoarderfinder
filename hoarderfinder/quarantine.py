@@ -15,7 +15,7 @@ RETENTION_DAYS = 30
 
 
 def qdir() -> Path:
-    d = Path(os.environ.get("CLEANFINDER_HOME", Path.home() / ".cleanfinder")) / "quarantine"
+    d = Path(os.environ.get("HOARDERFINDER_HOME", Path.home() / ".hoarderfinder")) / "quarantine"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -61,10 +61,10 @@ def restore(entry_id: str) -> str:
     audit.require_writable()
     entries = read_journal()
     if not entries:
-        raise KeyError("quarantena vuota")
+        raise KeyError("Quarantine is empty")
     e = entries[-1] if entry_id == "last" else next((x for x in entries if x["id"] == entry_id), None)
     if e is None:
-        raise KeyError(f"id sconosciuto: {entry_id}")
+        raise KeyError(f"Unknown ID: {entry_id}")
     if e.get("rclone"):
         from . import remote
         remote.move_back(e["stored"], e["orig"])
@@ -78,7 +78,7 @@ def restore(entry_id: str) -> str:
         _write([x for x in entries if x["id"] != e["id"]])
         return e["orig"]
     if os.path.lexists(e["orig"]):
-        raise FileExistsError(f"esiste già: {e['orig']}")
+        raise FileExistsError(f"Already exists: {e['orig']}")
     os.makedirs(os.path.dirname(e["orig"]), exist_ok=True)
     shutil.move(e["stored"], e["orig"])
     shutil.rmtree(os.path.dirname(e["stored"]), ignore_errors=True)

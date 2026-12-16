@@ -1,4 +1,4 @@
-from cleanfinder.cli import main
+from hoarderfinder.cli import main
 import sys
 
 sys.exit(main())

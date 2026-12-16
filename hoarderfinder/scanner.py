@@ -14,12 +14,12 @@ SAFE, REVIEW = "safe", "review"
 
 # Directory names that are regenerable build/cache artifacts.
 ARTIFACT_DIRS = {
-    "node_modules": "Dipendenze Node (rigenerabili con npm install)",
-    "__pycache__": "Cache bytecode Python",
-    ".pytest_cache": "Cache pytest",
-    ".mypy_cache": "Cache mypy",
-    ".gradle": "Cache Gradle",
-    ".tox": "Ambienti tox",
+    "node_modules": "Node dependencies (regenerable with npm install)",
+    "__pycache__": "Python bytecode cache",
+    ".pytest_cache": "pytest cache",
+    ".mypy_cache": "mypy cache",
+    ".gradle": "Gradle cache",
+    ".tox": "tox environments",
 }
 VCS_DIRS = {".git", ".hg", ".svn"}
 TEMP_EXT = {".tmp", ".temp", ".bak", ".old", ".swp", ".crdownload", ".part"}
@@ -65,7 +65,7 @@ def protected_roots() -> list[Path]:
 
 def is_protected(path: str | Path) -> bool:
     p = Path(os.path.abspath(path))
-    if p == Path(p.anchor) or p == Path.home() or ".cleanfinder" in p.parts:
+    if p == Path(p.anchor) or p == Path.home() or ".hoarderfinder" in p.parts:
         return True
     return any(p == r or r in p.parents for r in protected_roots())
 
@@ -128,14 +128,14 @@ def scan(
                     had_artifact = True  # never look inside, never call the parent empty
                     continue
                 if d in ARTIFACT_DIRS:
-                    add(Item(full, dir_size(full), "Artefatti di build/cache",
+                    add(Item(full, dir_size(full), "Build/cache artifacts",
                              ARTIFACT_DIRS[d], SAFE))
                     had_artifact = True
                     continue  # don't descend
                 keep.append(d)
             dirnames[:] = keep
             if not keep and not had_artifact and not filenames and dirpath != root:
-                add(Item(dirpath, 0, "Cartelle vuote", "Cartella vuota", SAFE))
+                add(Item(dirpath, 0, "Empty folders", "Empty folder", SAFE))
             for fn in filenames:
                 full = os.path.join(dirpath, fn)
                 try:
@@ -164,19 +164,19 @@ def _classify(full, fn, st, cache_root, large_mb, old_days, now, add) -> None:
     low, ext = fn.lower(), os.path.splitext(fn.lower())[1]
     age_days = (now - st.st_mtime) / 86400
     if low in TEMP_NAMES or ext in TEMP_EXT or fn.endswith("~"):
-        add(Item(full, st.st_size, "File temporanei", "File temporaneo/backup", SAFE))
+        add(Item(full, st.st_size, "Temporary files", "Temporary/backup file", SAFE))
     elif ext in LOG_EXT and age_days > 30:
-        add(Item(full, st.st_size, "Log vecchi", f"Log non modificato da {int(age_days)} giorni", SAFE))
+        add(Item(full, st.st_size, "Old logs", f"Log not modified for {int(age_days)} days", SAFE))
     elif cache_root and age_days > 7:
-        add(Item(full, st.st_size, "Cache", "File di cache/temp non recente", SAFE))
+        add(Item(full, st.st_size, "Cache", "Older cache/temp file", SAFE))
     elif ext in INSTALLER_EXT and age_days > 30 and "download" in full.lower():
-        add(Item(full, st.st_size, "Installer scaricati", "Installer/immagine disco in Downloads", REVIEW))
+        add(Item(full, st.st_size, "Downloaded installers", "Installer/disk image in Downloads", REVIEW))
     elif st.st_size >= large_mb * 1024 * 1024:
-        add(Item(full, st.st_size, "File grandi", f"Più di {large_mb} MB", REVIEW))
+        add(Item(full, st.st_size, "Large files", f"Larger than {large_mb} MB", REVIEW))
     elif st.st_size == 0:
-        add(Item(full, 0, "File vuoti", "File di 0 byte", REVIEW))
+        add(Item(full, 0, "Empty files", "Zero-byte file", REVIEW))
     elif age_days > old_days and "download" in full.lower():
-        add(Item(full, st.st_size, "Download vecchi", f"Non modificato da {int(age_days)} giorni", REVIEW))
+        add(Item(full, st.st_size, "Old downloads", f"Not modified for {int(age_days)} days", REVIEW))
 
 
 def _hash(path: str, limit: int | None = None) -> str | None:
@@ -218,4 +218,4 @@ def _find_duplicates(by_size, progress) -> Iterator[Item]:
                     continue
                 same.sort(key=lambda p: (os.path.getmtime(p), p))
                 for dup in same[1:]:
-                    yield Item(dup, size, "Duplicati", f"Copia identica di {same[0]}", REVIEW)
+                    yield Item(dup, size, "Duplicates", f"Identical copy of {same[0]}", REVIEW)

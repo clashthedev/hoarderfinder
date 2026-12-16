@@ -32,10 +32,10 @@ def open_location(path: str) -> None:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("CleanFinder")
+        self.title("HoarderFinder")
         self.geometry("1100x650")
         self.roots = default_roots()
-        self.rclone = None       # rclone 'nome:percorso' when scanning cloud/NAS
+        self.rclone = None       # rclone 'name:path' when scanning cloud/NAS
         self.serial = None       # ADB serial when scanning an Android phone
         self.items = []          # list[Item]
         self.checked = {}        # path -> bool (False = excluded from deletion)
@@ -47,26 +47,26 @@ class App(tk.Tk):
         top.pack(fill="x", padx=8, pady=6)
         self.lbl = ttk.Label(top, text=self._roots_text(), wraplength=700)
         self.lbl.pack(side="left")
-        ttk.Button(top, text="Analizza", command=self.start_scan).pack(side="right")
+        ttk.Button(top, text="Scan", command=self.start_scan).pack(side="right")
         ttk.Button(top, text="Cloud/NAS (rclone)", command=self.pick_remote).pack(side="right", padx=6)
         ttk.Button(top, text="Android (ADB)", command=self.pick_android).pack(side="right", padx=6)
-        ttk.Button(top, text="Aggiungi cartella…", command=self.add_root).pack(side="right", padx=6)
+        ttk.Button(top, text="Add folder…", command=self.add_root).pack(side="right", padx=6)
 
         bar = ttk.Frame(self)
         bar.pack(fill="x", padx=8)
-        ttk.Label(bar, text="Raggruppa per:").pack(side="left")
-        for t, v in (("Categoria", "category"), ("Cartella", "folder")):
+        ttk.Label(bar, text="Group by:").pack(side="left")
+        for t, v in (("Category", "category"), ("Folder", "folder")):
             ttk.Radiobutton(bar, text=t, value=v, variable=self.view, command=self.render).pack(side="left", padx=4)
         if not is_admin():
-            ttk.Button(bar, text="🔒 Riavvia come amministratore", command=self.elevate).pack(side="left", padx=12)
-        ttk.Button(bar, text="Seleziona solo 'safe'", command=lambda: self.preset(True)).pack(side="right")
-        ttk.Button(bar, text="Escludi tutto", command=lambda: self.preset(False)).pack(side="right", padx=6)
+            ttk.Button(bar, text="🔒 Restart as administrator", command=self.elevate).pack(side="left", padx=12)
+        ttk.Button(bar, text="Select only 'safe'", command=lambda: self.preset(True)).pack(side="right")
+        ttk.Button(bar, text="Exclude all", command=lambda: self.preset(False)).pack(side="right", padx=6)
 
         cols = ("size", "score", "used", "reason", "path")
         self.tree = ttk.Treeview(self, columns=cols, selectmode="browse")
-        self.tree.heading("#0", text="Elemento  (clic sulla casella per includere/escludere)")
-        for c, t, w in (("size", "Dimensione", 90), ("score", "Cancellabilità", 90), ("used", "Ultimo uso", 150),
-                        ("reason", "Motivo", 200), ("path", "Posizione", 400)):
+        self.tree.heading("#0", text="Item (click the checkbox to include/exclude)")
+        for c, t, w in (("size", "Size", 90), ("score", "Deletion safety", 90), ("used", "Last used", 150),
+                        ("reason", "Reason", 200), ("path", "Location", 400)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="e" if c == "size" else "w")
         self.tree.column("#0", width=300)
@@ -83,19 +83,19 @@ class App(tk.Tk):
 
         bot = ttk.Frame(self)
         bot.pack(fill="x", side="bottom", padx=8, pady=6)
-        self.status = ttk.Label(bot, text="Pronto.")
+        self.status = ttk.Label(bot, text="Ready.")
         self.status.pack(side="left")
-        self.del_btn = ttk.Button(bot, text="Cancella selezionati", command=self.delete)
+        self.del_btn = ttk.Button(bot, text="Delete selected", command=self.delete)
         self.del_btn.pack(side="right")
-        for t, v in (("Definitivo", "permanent"), ("Cestino OS", "trash"), ("Quarantena (annullabile)", "quarantine")):
+        for t, v in (("Permanent", "permanent"), ("OS trash", "trash"), ("Quarantine (undoable)", "quarantine")):
             ttk.Radiobutton(bot, text=t, value=v, variable=self.mode).pack(side="right", padx=4)
-        ttk.Button(bot, text="Ripristina…", command=self.restore_dialog).pack(side="right", padx=10)
+        ttk.Button(bot, text="Restore…", command=self.restore_dialog).pack(side="right", padx=10)
 
     def elevate(self):
         if relaunch_elevated(["--gui"]):
             self.destroy()
         else:
-            messagebox.showerror("Errore", "Impossibile ottenere i privilegi di amministratore.")
+            messagebox.showerror("Error", "Unable to obtain administrator privileges.")
 
     @staticmethod
     def used_text(i):
@@ -107,12 +107,12 @@ class App(tk.Tk):
         sel = self.tree.selection()
         if sel and sel[0] in self.node_item:
             i = self.node_item[sel[0]]
-            self.status.config(text=f"Perché {i.score}/100: " + ("; ".join(i.hints) or i.reason))
+            self.status.config(text=f"Why {i.score}/100: " + ("; ".join(i.hints) or i.reason))
 
     def restore_dialog(self):
         from . import quarantine as q
         win = tk.Toplevel(self)
-        win.title("Quarantena — ripristina")
+        win.title("Quarantine — restore")
         lb = tk.Listbox(win, width=110, height=15, selectmode="extended")
         lb.pack(fill="both", expand=True, padx=8, pady=8)
         entries = []
@@ -128,24 +128,24 @@ class App(tk.Tk):
                 try:
                     q.restore(entries[idx]["id"])
                 except Exception as ex:
-                    messagebox.showerror("Errore", str(ex), parent=win)
+                    messagebox.showerror("Error", str(ex), parent=win)
             load()
 
         def do_purge():
-            self.status.config(text=f"Liberati {human(q.purge())} dalla quarantena scaduta.")
+            self.status.config(text=f"Freed {human(q.purge())} from expired quarantine items.")
             load()
 
         row = ttk.Frame(win)
         row.pack(pady=6)
-        ttk.Button(row, text="Ripristina selezionati", command=do_restore).pack(side="left", padx=6)
-        ttk.Button(row, text="Svuota scaduti (>30 gg)", command=do_purge).pack(side="left", padx=6)
+        ttk.Button(row, text="Restore selected", command=do_restore).pack(side="left", padx=6)
+        ttk.Button(row, text="Purge expired (>30 days)", command=do_purge).pack(side="left", padx=6)
         load()
 
     def pick_remote(self):
-        r = simpledialog.askstring("Storage remoto", "Remote rclone (nome:percorso), es. nas:condiviso/progetti")
+        r = simpledialog.askstring("Remote storage", "rclone remote (name:path), e.g. nas:shared/projects")
         if r:
             self.rclone, self.serial = r.strip(), None
-            self.lbl.config(text=f"Storage remoto: {self.rclone}")
+            self.lbl.config(text=f"Remote storage: {self.rclone}")
             self.start_scan()
 
     def pick_android(self):
@@ -156,15 +156,15 @@ class App(tk.Tk):
             self.serial = None
             messagebox.showerror("Android", str(e))
             return
-        self.lbl.config(text=f"Dispositivo Android {self.serial}: {', '.join(android.DEFAULT_ROOTS)}")
+        self.lbl.config(text=f"Android device {self.serial}: {', '.join(android.DEFAULT_ROOTS)}")
         self.start_scan()
 
     def _roots_text(self):
         if self.rclone:
-            return f"Storage remoto: {self.rclone}"
+            return f"Remote storage: {self.rclone}"
         if self.serial:
-            return f"Dispositivo Android {self.serial}"
-        return "Cartelle analizzate: " + ", ".join(self.roots)
+            return f"Android device {self.serial}"
+        return "Folders to scan: " + ", ".join(self.roots)
 
     def add_root(self):
         self.serial = self.rclone = None
@@ -175,7 +175,7 @@ class App(tk.Tk):
 
     # ---- scan ----
     def start_scan(self):
-        self.status.config(text="Analisi in corso…")
+        self.status.config(text="Scanning…")
         self.tree.delete(*self.tree.get_children())
         threading.Thread(target=self._scan, daemon=True).start()
 
@@ -186,11 +186,11 @@ class App(tk.Tk):
             elif self.serial:
                 items = android.scan(self.serial)
             else:
-                items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
+                items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Scanning: " + p[-90:]}))
         except (android.AdbError, remote.RcloneError) as e:
-            self.after(0, messagebox.showerror, "Errore", str(e))
+            self.after(0, messagebox.showerror, "Error", str(e))
             return
-        self.after(0, self.status.config, {"text": "Raccolta informazioni su utilizzo e provenienza…"})
+        self.after(0, self.status.config, {"text": "Collecting usage and provenance information…"})
         enrich(items)
         self.after(0, self._done, items)
 
@@ -218,7 +218,7 @@ class App(tk.Tk):
                                  values=(human(sum(x.size for x in its)), "", "", "", where), open=False)
             for i in its:
                 iid = self.tree.insert(g, "end", text=f"{OFF} {os.path.basename(i.path)}",
-                                       values=(human(i.size), f"{i.score}/100", self.used_text(i), i.reason + (" 🔒 richiede admin" if i.needs_admin else ""), i.path))
+                                       values=(human(i.size), f"{i.score}/100", self.used_text(i), i.reason + (" 🔒 requires admin" if i.needs_admin else ""), i.path))
                 self.node_item[iid] = i
             self.refresh_group(g)
         self.update_status()
@@ -242,9 +242,9 @@ class App(tk.Tk):
     def update_status(self):
         sel = self.selected()
         total = sum(i.size for i in self.items)
-        self.status.config(text=f"Trovati {len(self.items)} elementi ({human(total)}) — "
-                                f"selezionati per l'eliminazione: {len(sel)} ({human(sum(i.size for i in sel))})")
-        self.del_btn.config(text=f"Cancella selezionati ({len(sel)})")
+        self.status.config(text=f"Found {len(self.items)} items ({human(total)}) — "
+                                f"selected for deletion: {len(sel)} ({human(sum(i.size for i in sel))})")
+        self.del_btn.config(text=f"Delete selected ({len(sel)})")
 
     # ---- interaction ----
     def on_click(self, ev):
@@ -278,8 +278,8 @@ class App(tk.Tk):
         self.tree.selection_set(iid)
         i = self.node_item[iid]
         self.menu.delete(0, "end")
-        self.menu.add_command(label="Apri cartella contenitore", command=lambda: self.reveal(i.path))
-        self.menu.add_command(label="Escludi dall'eliminazione" if self.checked[i.path] else "Includi nell'eliminazione",
+        self.menu.add_command(label="Open containing folder", command=lambda: self.reveal(i.path))
+        self.menu.add_command(label="Exclude from deletion" if self.checked[i.path] else "Include in deletion",
                               command=lambda: self.toggle(iid))
         self.menu.tk_popup(ev.x_root, ev.y_root)
 
@@ -293,22 +293,22 @@ class App(tk.Tk):
         try:
             open_location(path)
         except Exception as e:
-            messagebox.showerror("Errore", str(e))
+            messagebox.showerror("Error", str(e))
 
     # ---- delete ----
     def delete(self):
         sel = self.selected()
         if not sel:
-            messagebox.showinfo("CleanFinder", "Nessun elemento selezionato.")
+            messagebox.showinfo("HoarderFinder", "No items selected.")
             return
         mode = self.mode.get()
         perm = mode == "permanent"
-        msg = f"Cancellare {len(sel)} elementi ({human(sum(i.size for i in sel))}) " + \
-              {"permanent": "DEFINITIVAMENTE?\nNon sarà recuperabile.", "trash": "spostandoli nel cestino?",
-                "quarantine": "spostandoli in quarantena (ripristinabili per 30 giorni)?"}[mode]
+        msg = f"Delete {len(sel)} items ({human(sum(i.size for i in sel))}) " + \
+              {"permanent": "PERMANENTLY?\nThis cannot be undone.", "trash": "by moving them to the trash?",
+                "quarantine": "by moving them to quarantine (restorable for 30 days)?"}[mode]
         if any(i.safety != SAFE for i in sel):
-            msg += "\n\nAttenzione: la selezione include elementi da rivedere (non 'safe')."
-        if not messagebox.askyesno("Conferma", msg, icon="warning"):
+            msg += "\n\nWarning: your selection includes items that need review (not 'safe')."
+        if not messagebox.askyesno("Confirm", msg, icon="warning"):
             return
         m = "permanent" if mode == "permanent" else "quarantine"
         try:
@@ -319,18 +319,18 @@ class App(tk.Tk):
             else:
                 r = delete_paths([i.path for i in sel], mode=mode)
         except PermissionError as e:  # read-only policy
-            messagebox.showerror("CleanFinder", str(e))
+            messagebox.showerror("HoarderFinder", str(e))
             return
         done = set(r.deleted)
         self.items = [i for i in self.items if i.path not in done]
         self.render()
-        text = f"Liberati {human(r.freed)}."
+        text = f"Freed {human(r.freed)}."
         if r.errors:
-            messagebox.showwarning("Errori", "\n".join(f"{p}: {e}" for p, e in r.errors[:15]))
+            messagebox.showwarning("Errors", "\n".join(f"{p}: {e}" for p, e in r.errors[:15]))
             if r.denied and not is_admin() and messagebox.askyesno(
-                    "Privilegi", f"{len(r.denied)} elementi richiedono i diritti di amministratore.\nRiavviare come amministratore?"):
+                    "Privileges", f"{len(r.denied)} items require administrator privileges.\nRestart as administrator?"):
                 self.elevate()
-            text += f" Errori: {len(r.errors)}."
+            text += f" Errors: {len(r.errors)}."
         self.status.config(text=text + " " + self.status.cget("text"))
 
 
