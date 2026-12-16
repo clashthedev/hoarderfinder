@@ -13,7 +13,11 @@ from .deleter import delete_paths
 from . import android, remote
 from .insights import enrich
 from .privileges import is_admin, relaunch_elevated
+from .config import Config, ConfigError, load_config
+from .control import ScanControl
+from .gui_core import diff_lines, history_line, local_scan
 from .scanner import SAFE, default_roots, scan
+from .state import StateStore
 
 ON, OFF = "☑", "☐"
 
@@ -42,12 +46,20 @@ class App(tk.Tk):
         self.node_item = {}      # tree iid -> Item (leaves only)
         self.mode = tk.StringVar(value="quarantine")
         self.view = tk.StringVar(value="category")
+        self.cfg = Config()
+        self.cfg_path = None
+        self.record = tk.BooleanVar(value=False)
+        self.control = None      # ScanControl of the running local scan
+        self.resume_id = None
+        self.partial = False     # last scan was cancelled: deletion disabled
 
         top = ttk.Frame(self)
         top.pack(fill="x", padx=8, pady=6)
         self.lbl = ttk.Label(top, text=self._roots_text(), wraplength=700)
         self.lbl.pack(side="left")
         ttk.Button(top, text="Scan", command=self.start_scan).pack(side="right")
+        self.cancel_btn = ttk.Button(top, text="Cancel", command=self.cancel_scan, state="disabled")
+        self.cancel_btn.pack(side="right", padx=6)
         ttk.Button(top, text="Cloud/NAS (rclone)", command=self.pick_remote).pack(side="right", padx=6)
         ttk.Button(top, text="Android (ADB)", command=self.pick_android).pack(side="right", padx=6)
         ttk.Button(top, text="Add folder…", command=self.add_root).pack(side="right", padx=6)
@@ -59,6 +71,9 @@ class App(tk.Tk):
             ttk.Radiobutton(bar, text=t, value=v, variable=self.view, command=self.render).pack(side="left", padx=4)
         if not is_admin():
             ttk.Button(bar, text="🔒 Restart as administrator", command=self.elevate).pack(side="left", padx=12)
+        ttk.Checkbutton(bar, text="Record scan", variable=self.record).pack(side="left", padx=12)
+        ttk.Button(bar, text="History…", command=self.history_dialog).pack(side="left")
+        ttk.Button(bar, text="Load config…", command=self.load_config_dialog).pack(side="left", padx=6)
         ttk.Button(bar, text="Select only 'safe'", command=lambda: self.preset(True)).pack(side="right")
         ttk.Button(bar, text="Exclude all", command=lambda: self.preset(False)).pack(side="right", padx=6)
 
@@ -173,6 +188,74 @@ class App(tk.Tk):
             self.roots.append(d)
             self.lbl.config(text=self._roots_text())
 
+    # ---- config / history ----
+    def load_config_dialog(self):
+        path = filedialog.askopenfilename(title="Load config (TOML)", filetypes=[("TOML", "*.toml"), ("All", "*")])
+        if not path:
+            return
+        try:
+            self.cfg = load_config(path)
+        except ConfigError as e:
+            messagebox.showerror("Config error", str(e))
+            return
+        self.cfg_path = path
+        if self.cfg.roots:
+            self.serial = self.rclone = None
+            self.roots = list(self.cfg.roots)
+        self.lbl.config(text=self._roots_text())
+        self.status.config(text=f"Loaded config {os.path.basename(path)}.")
+
+    def cancel_scan(self):
+        if self.control:
+            self.control.cancel()
+            self.status.config(text="Cancelling…")
+
+    def history_dialog(self):
+        win = tk.Toplevel(self)
+        win.title("Scan history")
+        lb = tk.Listbox(win, width=120, height=12, selectmode="extended")
+        lb.pack(fill="x", padx=8, pady=8)
+        out = tk.Text(win, width=120, height=18)
+        out.pack(fill="both", expand=True, padx=8)
+        scans = []
+
+        def load():
+            with StateStore() as st:
+                scans[:] = st.list_scans(50)
+            lb.delete(0, "end")
+            for s in scans:
+                lb.insert("end", history_line(s))
+
+        def do_diff():
+            sel = [scans[i] for i in lb.curselection()]
+            if len(sel) != 2:
+                messagebox.showinfo("Diff", "Select exactly two scans.", parent=win)
+                return
+            old, new = sorted(sel, key=lambda s: s.id)
+            with StateStore() as st:
+                lines = diff_lines(st.diff(old.id, new.id))
+            out.delete("1.0", "end")
+            out.insert("end", f"Diff #{old.id} -> #{new.id}\n" + "\n".join(lines))
+
+        def do_resume():
+            sel = [scans[i] for i in lb.curselection()]
+            if len(sel) != 1 or sel[0].status == "complete":
+                messagebox.showinfo("Resume", "Select one cancelled/interrupted scan.", parent=win)
+                return
+            self.resume_id = sel[0].id
+            self.roots = list(sel[0].roots)
+            self.serial = self.rclone = None
+            self.lbl.config(text=self._roots_text())
+            win.destroy()
+            self.start_scan()
+
+        row = ttk.Frame(win)
+        row.pack(pady=6)
+        ttk.Button(row, text="Diff selected two", command=do_diff).pack(side="left", padx=6)
+        ttk.Button(row, text="Resume selected", command=do_resume).pack(side="left", padx=6)
+        ttk.Button(row, text="Refresh", command=load).pack(side="left", padx=6)
+        load()
+
     # ---- scan ----
     def start_scan(self):
         self.status.config(text="Scanning…")
@@ -180,24 +263,46 @@ class App(tk.Tk):
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _scan(self):
+        note = None
         try:
             if self.rclone:
                 items = remote.scan(self.rclone)
             elif self.serial:
                 items = android.scan(self.serial)
             else:
-                items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Scanning: " + p[-90:]}))
+                self.control = ScanControl(self.cfg.max_files_per_sec, self.cfg.max_mb_per_sec)
+                self.after(0, self.cancel_btn.config, {"state": "normal"})
+                resume, self.resume_id = self.resume_id, None
+                items, result = local_scan(
+                    self.roots, self.cfg, control=self.control, record=self.record.get(), resume=resume,
+                    progress=lambda p: self.after(0, self.status.config, {"text": "Scanning: " + p[-90:]}))
+                if result.status == "cancelled":
+                    note = "Scan cancelled; results are partial; deletion disabled."
+                    if result.scan_id:
+                        note += f" Resume from History (#{result.scan_id})."
+                elif result.scan_id:
+                    note = f"Scan recorded as #{result.scan_id}."
         except (android.AdbError, remote.RcloneError) as e:
             self.after(0, messagebox.showerror, "Error", str(e))
             return
+        except Exception as e:
+            self.after(0, messagebox.showerror, "Error", str(e))
+            return
+        finally:
+            self.control = None
+            self.after(0, self.cancel_btn.config, {"state": "disabled"})
         self.after(0, self.status.config, {"text": "Collecting usage and provenance information…"})
         enrich(items)
-        self.after(0, self._done, items)
+        self.after(0, self._done, items, note)
 
-    def _done(self, items):
+    def _done(self, items, note=None):
         self.items = items
-        self.checked = {i.path: i.safety == SAFE for i in items}
+        partial = bool(note and "cancelled" in note)
+        self.partial = partial
+        self.checked = {i.path: (i.safety == SAFE and not partial) for i in items}
         self.render()
+        if note:
+            self.status.config(text=note + " " + self.status.cget("text"))
 
     def preset(self, safe_only: bool):
         self.checked = {i.path: (i.safety == SAFE if safe_only else False) for i in self.items}
@@ -297,6 +402,9 @@ class App(tk.Tk):
 
     # ---- delete ----
     def delete(self):
+        if self.partial:
+            messagebox.showinfo("HoarderFinder", "The last scan was cancelled; rescan or resume before deleting.")
+            return
         sel = self.selected()
         if not sel:
             messagebox.showinfo("HoarderFinder", "No items selected.")
