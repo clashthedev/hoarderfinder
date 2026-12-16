@@ -109,7 +109,7 @@ def delete(items, remote: str, *, mode: str = "quarantine") -> Result:
         p = it.path
         try:
             name, path = split(p)
-            if name != base_name or not (path == base_path or path.startswith(base_path.rstrip("/") + "/")) \
+            if name != base_name or not (not base_path or path == base_path or path.startswith(base_path + "/")) \
                     or ".." in path.split("/") or f"{QDIR}/" in path:
                 raise PermissionError("Protected path")
             if mode == "permanent":
