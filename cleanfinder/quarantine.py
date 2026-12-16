@@ -44,6 +44,13 @@ def quarantine(path: str, size: int) -> str:
     return entry_id
 
 
+def record(entry_id: str, orig: str, stored: str, size: int, adb: str | None = None) -> None:
+    """Journal an item that was quarantined elsewhere (e.g. on an Android device)."""
+    with _journal().open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": entry_id, "ts": time.time(), "orig": orig, "stored": stored,
+                            "size": size, "adb": adb}, ensure_ascii=False) + "\n")
+
+
 def restore(entry_id: str) -> str:
     """Restore by id (or 'last'). Never overwrites: raises FileExistsError if the original path is taken."""
     entries = read_journal()
@@ -52,6 +59,11 @@ def restore(entry_id: str) -> str:
     e = entries[-1] if entry_id == "last" else next((x for x in entries if x["id"] == entry_id), None)
     if e is None:
         raise KeyError(f"id sconosciuto: {entry_id}")
+    if e.get("adb"):
+        from . import android
+        android.move_back(e["adb"], e["stored"], e["orig"])
+        _write([x for x in entries if x["id"] != e["id"]])
+        return e["orig"]
     if os.path.lexists(e["orig"]):
         raise FileExistsError(f"esiste già: {e['orig']}")
     os.makedirs(os.path.dirname(e["orig"]), exist_ok=True)
@@ -66,7 +78,15 @@ def purge(older_than_days: float = RETENTION_DAYS) -> int:
     keep, freed, cutoff = [], 0, time.time() - older_than_days * 86400
     for e in read_journal():
         if e["ts"] <= cutoff:
-            shutil.rmtree(os.path.dirname(e["stored"]), ignore_errors=True)
+            if e.get("adb"):
+                from . import android
+                try:
+                    android.remove_stored(e["adb"], e["stored"])
+                except Exception:
+                    keep.append(e)  # device offline: retry next time
+                    continue
+            else:
+                shutil.rmtree(os.path.dirname(e["stored"]), ignore_errors=True)
             freed += e["size"]
         else:
             keep.append(e)

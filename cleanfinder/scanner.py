@@ -42,6 +42,7 @@ class Item:
     git_state: str | None = None
     score: int = 0  # 0-100, higher = safer to delete
     hints: list = field(default_factory=list)
+    remote: str | None = None  # ADB serial when the item lives on an Android device
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -55,7 +56,10 @@ def protected_roots() -> list[Path]:
                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
     else:
         base = ["/bin", "/sbin", "/usr", "/etc", "/boot", "/lib", "/lib64", "/dev",
-                "/proc", "/sys", "/System", "/Library", "/Applications", "/var/lib"]
+                "/proc", "/sys", "/System", "/Library", "/Applications", "/var/lib",
+                "/system", "/vendor", "/apex", "/product"]
+        if os.environ.get("PREFIX"):  # Termux
+            base.append(os.environ["PREFIX"])
     return [Path(p) for p in base]
 
 
@@ -77,9 +81,16 @@ def dir_size(path: str) -> int:
     return total
 
 
+def is_android() -> bool:
+    return "ANDROID_ROOT" in os.environ or "com.termux" in os.environ.get("PREFIX", "")
+
+
 def default_roots() -> list[str]:
     home = Path.home()
     roots = [str(home / d) for d in ("Downloads", "Desktop", "Documents", ".cache")]
+    if is_android():
+        shared = "/storage/emulated/0"
+        roots += [f"{shared}/{d}" for d in ("Download", "DCIM/.thumbnails", "Pictures", "Movies", "Documents")]
     roots.append(tempfile.gettempdir())
     return [r for r in roots if os.path.isdir(r)]
 

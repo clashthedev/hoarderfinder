@@ -55,3 +55,11 @@ python -m unittest discover tests
 - **Provenienza**: URL di download (Mark-of-the-Web su Windows, `kMDItemWhereFroms` su macOS, xattr su Linux) → "riscaricabile"; stato git → "ignorato" (si rigenera) o "versionato" (recuperabile).
 - **Punteggio di cancellabilità 0-100 spiegato**: ogni elemento mostra *perché* (es. "mai usato da 24 mesi con VLC", "ignorato da git"). Un file usato da pochi giorni viene penalizzato.
 - **Quarantena con annulla**, uguale su tutti i sistemi: `--undo-list`, `--undo ID|last`, `--purge` (gli elementi scadono dopo 30 giorni). Nella GUI: pulsante *Ripristina…*. Non sovrascrive mai file esistenti.
+
+## Android
+
+- **Da PC via ADB** (consigliato): abilita *Debug USB* sul telefono, installa [platform-tools](https://developer.android.com/tools/releases/platform-tools) e collega il cavo.
+  `cleanfinder --android` (CLI; opzionale il seriale; i `paths` sono percorsi sul telefono, es. `/sdcard/Download`) oppure il pulsante *Android (ADB)* nella GUI. Stesse categorie, punteggio, esclusioni, quarantena e `--undo`; la quarantena sta sul telefono in `/sdcard/.cleanfinder_quarantine` (il giornale sul PC), quindi lo spazio si libera solo con `--purge`/scadenza o con `--mode permanent`.
+  Si tocca solo l'archivio condiviso (`/sdcard`, `/storage/emulated`); il cestino di sistema non esiste su Android.
+- **Sul telefono con Termux**: `pkg install python`, `termux-setup-storage`, poi `pip install .` e `cleanfinder` (CLI, senza GUI): Download, DCIM/.thumbnails, Pictures, Movies, Documents sono aggiunti ai percorsi predefiniti.
+- Limiti: la cronologia "ultimo utilizzo" dell'app non è disponibile su Android (si usa la data di modifica); i dati privati delle app (`/data`, `Android/data` su Android 11+) non sono accessibili senza root.

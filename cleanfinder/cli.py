@@ -76,6 +76,9 @@ def main(argv=None) -> int:
     ap.add_argument("--html", metavar="FILE", help="salva un report HTML navigabile")
     ap.add_argument("--elevate", action="store_true",
                     help="riavvia con privilegi di amministratore/root (il sistema chiede la password)")
+    ap.add_argument("--android", nargs="?", const="", metavar="SERIALE",
+                    help="analizza un telefono Android collegato via ADB (i 'paths' sono percorsi sul dispositivo, "
+                         "es. /sdcard/Download)")
     ap.add_argument("--delete", choices=["safe", "all"], help="cancella gli elementi 'safe' o tutti (chiede conferma)")
     ap.add_argument("--mode", choices=["quarantine", "trash", "permanent"], default="quarantine",
                     help="quarantine (default, annullabile per 30 gg), trash (cestino OS) o permanent")
@@ -102,8 +105,20 @@ def main(argv=None) -> int:
         run()
         return 0
 
-    items = scan(a.paths or default_roots(), large_mb=a.large_mb, old_days=a.old_days,
-                 duplicates=not a.no_duplicates)
+    serial = None
+    if a.android is not None:
+        from . import android
+        try:
+            serial = android.resolve_serial(a.android or None)
+            print(f"Dispositivo Android: {serial}")
+            items = android.scan(serial, a.paths or None, large_mb=a.large_mb, old_days=a.old_days,
+                                 duplicates=not a.no_duplicates)
+        except android.AdbError as e:
+            print("Errore ADB:", e, file=sys.stderr)
+            return 4
+    else:
+        items = scan(a.paths or default_roots(), large_mb=a.large_mb, old_days=a.old_days,
+                     duplicates=not a.no_duplicates)
     enrich(items)
     items = [i for i in items if not any(fnmatch.fnmatch(i.path, g) for g in a.exclude)]
     if a.html:
@@ -131,7 +146,7 @@ def main(argv=None) -> int:
         if adm and not is_admin():
             print(f"Nota: {len(adm)} elementi ({human(sum(i.size for i in adm))}) richiedono privilegi di "
                   "amministratore; riesegui con --elevate per poterli cancellare.")
-        elif is_admin():
+        elif is_admin() and not serial:
             print("Attenzione: in esecuzione con privilegi elevati, controlla bene la selezione.")
 
     if a.delete:
@@ -142,6 +157,8 @@ def main(argv=None) -> int:
             print("Niente da cancellare.")
             return 0
         mode_ = "permanent" if a.permanent else a.mode
+        if serial and mode_ == "trash":
+            mode_ = "quarantine"  # Android has no accessible OS trash
         mode = {"permanent": "DEFINITIVAMENTE", "trash": "nel cestino",
                 "quarantine": "in quarantena (annullabile con --undo per 30 giorni)"}[mode_]
         print(f"\nStai per cancellare {len(sel)} elementi ({human(sum(i.size for i in sel))}) {mode}.")
@@ -150,7 +167,10 @@ def main(argv=None) -> int:
             return 1
         if not is_admin() and any(i.needs_admin for i in sel):
             print("Alcuni elementi richiedono privilegi di amministratore e probabilmente falliranno (usa --elevate).")
-        r = delete_paths([i.path for i in sel], mode=mode_)
+        if serial:
+            r = android.delete(sel, serial, mode="permanent" if mode_ == "permanent" else "quarantine")
+        else:
+            r = delete_paths([i.path for i in sel], mode=mode_)
         print(f"Cancellati {len(r.deleted)} elementi, liberati {human(r.freed)}.")
         for p, e in r.errors:
             print(f"  errore: {p}: {e}", file=sys.stderr)

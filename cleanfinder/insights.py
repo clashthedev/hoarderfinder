@@ -110,6 +110,9 @@ def enrich(items, now: float | None = None, limit: int = 3000) -> None:
     """Fill last_used/last_app/source_url/git/score/hints on each Item (in place)."""
     now = now or time.time()
     for n, it in enumerate(items):
+        if it.remote:  # on-device item: only mtime is known
+            it.score, it.hints = score(it, now)
+            continue
         try:
             st = os.lstat(it.path)
         except OSError:

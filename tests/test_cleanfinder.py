@@ -1,6 +1,7 @@
 import os
 import tempfile
 import time
+import shutil
 import unittest
 
 from cleanfinder.deleter import delete_paths
@@ -78,3 +79,54 @@ class Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FAKE_ADB = """#!/bin/sh
+[ "$1" = "-s" ] && shift 2
+case "$1" in
+  devices) printf 'List of devices attached\\nFAKE1\\tdevice\\n\\n';;
+  shell) shift; cmd=$(printf '%s' "$*" | sed "s#/sdcard#$FAKE_SDCARD#g"); out=$(sh -c "$cmd"); rc=$?
+         printf '%s\\n' "$out" | sed "s#$FAKE_SDCARD#/sdcard#g"; exit $rc;;
+esac
+"""
+
+
+@unittest.skipIf(os.name == "nt", "fake adb needs a POSIX shell")
+class AndroidTests(unittest.TestCase):
+    def setUp(self):
+        from cleanfinder import android
+        self.android = android
+        self.d = tempfile.mkdtemp(prefix="cf_adb_")
+        os.makedirs(f"{self.d}/bin")
+        with open(f"{self.d}/bin/adb", "w") as f:
+            f.write(FAKE_ADB)
+        os.chmod(f"{self.d}/bin/adb", 0o755)
+        os.makedirs(f"{self.d}/sd/Download")
+        self.env = {k: os.environ.get(k) for k in ("PATH", "FAKE_SDCARD", "CLEANFINDER_HOME")}
+        os.environ.update(PATH=f"{self.d}/bin:" + os.environ["PATH"], FAKE_SDCARD=f"{self.d}/sd",
+                          CLEANFINDER_HOME=f"{self.d}/home")
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_scan_delete_undo(self):
+        touch(f"{self.d}/sd/Download/x.crdownload", b"abc")
+        touch(f"{self.d}/sd/Download/d1.bin", b"same")
+        touch(f"{self.d}/sd/Download/d2.bin", b"same")
+        items = self.android.scan()
+        cats = {os.path.basename(i.path): i.category for i in items}
+        self.assertEqual(cats["x.crdownload"], "File temporanei")
+        self.assertEqual(list(cats.values()).count("Duplicati"), 1)
+        r = self.android.delete([i for i in items if i.path.endswith("x.crdownload")], "FAKE1")
+        self.assertEqual(r.errors, [])
+        self.assertFalse(os.path.exists(f"{self.d}/sd/Download/x.crdownload"))
+        q.restore("last")
+        self.assertTrue(os.path.exists(f"{self.d}/sd/Download/x.crdownload"))
+
+    def test_refuses_system_paths(self):
+        from cleanfinder.scanner import Item
+        r = self.android.delete([Item("/system/bin/sh", 1, "x", "x", "safe")], "FAKE1")
+        self.assertEqual(len(r.errors), 1)
+        self.assertFalse(self.android.is_allowed("/sdcard/../data/x"))

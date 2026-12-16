@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from .cli import human
 from .deleter import delete_paths
+from . import android
 from .insights import enrich
 from .privileges import is_admin, relaunch_elevated
 from .scanner import SAFE, default_roots, scan
@@ -34,6 +35,7 @@ class App(tk.Tk):
         self.title("CleanFinder")
         self.geometry("1100x650")
         self.roots = default_roots()
+        self.serial = None       # ADB serial when scanning an Android phone
         self.items = []          # list[Item]
         self.checked = {}        # path -> bool (False = excluded from deletion)
         self.node_item = {}      # tree iid -> Item (leaves only)
@@ -45,6 +47,7 @@ class App(tk.Tk):
         self.lbl = ttk.Label(top, text=self._roots_text(), wraplength=700)
         self.lbl.pack(side="left")
         ttk.Button(top, text="Analizza", command=self.start_scan).pack(side="right")
+        ttk.Button(top, text="Android (ADB)", command=self.pick_android).pack(side="right", padx=6)
         ttk.Button(top, text="Aggiungi cartella…", command=self.add_root).pack(side="right", padx=6)
 
         bar = ttk.Frame(self)
@@ -136,10 +139,23 @@ class App(tk.Tk):
         ttk.Button(row, text="Svuota scaduti (>30 gg)", command=do_purge).pack(side="left", padx=6)
         load()
 
+    def pick_android(self):
+        try:
+            self.serial = android.resolve_serial(None)
+        except android.AdbError as e:
+            self.serial = None
+            messagebox.showerror("Android", str(e))
+            return
+        self.lbl.config(text=f"Dispositivo Android {self.serial}: {', '.join(android.DEFAULT_ROOTS)}")
+        self.start_scan()
+
     def _roots_text(self):
+        if self.serial:
+            return f"Dispositivo Android {self.serial}"
         return "Cartelle analizzate: " + ", ".join(self.roots)
 
     def add_root(self):
+        self.serial = None
         d = filedialog.askdirectory()
         if d and d not in self.roots:
             self.roots.append(d)
@@ -152,7 +168,14 @@ class App(tk.Tk):
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _scan(self):
-        items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
+        try:
+            if self.serial:
+                items = android.scan(self.serial)
+            else:
+                items = scan(self.roots, progress=lambda p: self.after(0, self.status.config, {"text": "Analisi: " + p[-90:]}))
+        except android.AdbError as e:
+            self.after(0, messagebox.showerror, "Android", str(e))
+            return
         self.after(0, self.status.config, {"text": "Raccolta informazioni su utilizzo e provenienza…"})
         enrich(items)
         self.after(0, self._done, items)
@@ -273,7 +296,10 @@ class App(tk.Tk):
             msg += "\n\nAttenzione: la selezione include elementi da rivedere (non 'safe')."
         if not messagebox.askyesno("Conferma", msg, icon="warning"):
             return
-        r = delete_paths([i.path for i in sel], mode=mode)
+        if self.serial:
+            r = android.delete(sel, self.serial, mode="permanent" if mode == "permanent" else "quarantine")
+        else:
+            r = delete_paths([i.path for i in sel], mode=mode)
         done = set(r.deleted)
         self.items = [i for i in self.items if i.path not in done]
         self.render()
