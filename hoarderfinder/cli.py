@@ -147,6 +147,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="hoarderfinder", description="Find and remove unnecessary files.")
     ap.add_argument("paths", nargs="*", help="folders to scan (default: Downloads, Desktop, cache, temp)")
     ap.add_argument("--gui", action="store_true", help="open the graphical interface")
+    ap.add_argument("--web", action="store_true", help="open the local web interface (requires the web extra)")
     ap.add_argument("--large-mb", type=int, default=None, help="large-file threshold (default: 500)")
     ap.add_argument("--old-days", type=int, default=None, help="old-download threshold (default: 180)")
     ap.add_argument("--config", metavar="FILE",
@@ -189,6 +190,27 @@ def main(argv=None) -> int:
     ap.add_argument("--purge", action="store_true", help="permanently remove quarantined items older than 30 days")
     ap.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     a = ap.parse_args(argv)
+
+    if a.web:
+        try:
+            from .web import serve
+        except ImportError as e:
+            if e.name not in ("fastapi", "uvicorn"):
+                raise
+            print("Web interface requires: pip install hoarderfinder[web]", file=sys.stderr)
+            return 1
+        try:
+            cfg = load_config(a.config)
+        except ConfigError as e:
+            print("Config error:", e, file=sys.stderr)
+            return 6
+        cfg.rules = with_overrides(cfg.rules, large_mb=a.large_mb, old_days=a.old_days,
+                                   duplicates=False if a.no_duplicates else None)
+        cfg.roots = a.paths or cfg.roots
+        cfg.excludes = list(a.exclude) + cfg.excludes
+        cfg.max_files_per_sec = a.max_files_per_sec or cfg.max_files_per_sec
+        cfg.max_mb_per_sec = a.max_mb_per_sec or cfg.max_mb_per_sec
+        return serve(cfg, a.state_db)
 
     if a.read_only:
         os.environ["HOARDERFINDER_READONLY"] = "1"

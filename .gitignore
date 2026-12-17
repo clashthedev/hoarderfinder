@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 *.egg-info/
+webui/node_modules/
+hoarderfinder/web_dist/
+dist/
+build/
