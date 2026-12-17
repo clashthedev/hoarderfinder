@@ -5,8 +5,10 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 import socket
+import string
 import threading
 import uuid
 import webbrowser
@@ -23,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .config import Config
 from .control import ScanControl
+from .privileges import is_admin
 from .scanner import default_roots, local_items, run_scan
 from .state import StateStore
 
@@ -73,6 +76,21 @@ class HistoryEntry(BaseModel):
     cursor: Optional[dict]
     item_count: int
     item_bytes: int
+
+
+class BrowseDirectory(BaseModel):
+    name: str
+    path: str
+
+
+class BrowseResponse(BaseModel):
+    path: Optional[str]
+    directories: List[BrowseDirectory]
+
+
+class SystemStatus(BaseModel):
+    device_id: str
+    is_admin: bool
 
 
 @dataclass
@@ -188,6 +206,32 @@ def create_api(service: ScanService) -> APIRouter:
     @router.get("/history", response_model=List[HistoryEntry])
     def history(limit: int = Query(20, ge=1, le=1000)):
         return service.history(limit)
+
+    @router.get("/browse", response_model=BrowseResponse)
+    def browse(path: Optional[str] = Query(None, description="Directory to list; omitted lists filesystem roots")):
+        if path is None:
+            if os.name == "nt":
+                drives = [f"{letter}:{os.sep}" for letter in string.ascii_uppercase
+                          if Path(f"{letter}:{os.sep}").is_dir()]
+                return {"path": None, "directories": [{"name": drive, "path": drive} for drive in drives]}
+            path = os.path.abspath(os.sep)
+        directory = Path(os.path.abspath(os.path.expanduser(path)))
+        if not directory.is_dir():
+            raise HTTPException(404, "Directory not found")
+        try:
+            directories = [
+                {"name": entry.name, "path": entry.path}
+                for entry in os.scandir(directory)
+                if entry.is_dir(follow_symlinks=False)
+            ]
+        except OSError as exc:
+            raise HTTPException(403, f"Cannot list directory: {exc.strerror or exc}") from exc
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        return {"path": str(directory), "directories": directories}
+
+    @router.get("/system", response_model=SystemStatus)
+    def system_status():
+        return {"device_id": socket.gethostname() or "unknown", "is_admin": is_admin()}
 
     return router
 
