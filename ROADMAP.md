@@ -52,7 +52,30 @@ Pure-Python 3.9+ package with no mandatory dependencies. Modules: `scanner`, `in
 - [ ] Platform junk rules: Windows update/temp caches, macOS caches, package-manager caches, Android app caches and thumbnails
 - [ ] Scheduled local scans (cron/Task Scheduler helper, or built-in `--daemon`)
 - [ ] Report history in HTML and CSV export
-- [ ] GUI: use history and diff, rule configuration
+- [ ] Tk GUI: history/diff and rule configuration (in progress, PR #47); after that the Tk GUI is in maintenance mode only
+
+## Web UI (primary interface, spans Phase 1 and Phase 2)
+
+Decision: the main GUI is a responsive web UI, not a restyled Tk GUI. One UI and one REST API serve every mode, so standalone and server stay consistent:
+
+- **Standalone (local):** `hoarderfinder --web` starts a localhost-only server with the UI; no central server needed.
+- **Agent:** same core, no UI required; it pushes scans to the server over outbound HTTPS (works behind NAT, also for phones).
+- **Server:** the same API and UI plus index, multiple devices, scheduler, auth and dashboards.
+
+Stack: FastAPI/uvicorn as an optional extra (`pip install hoarderfinder[web]`, the CLI keeps zero mandatory dependencies); frontend in Svelte + Vite + TypeScript, built in CI and shipped inside the wheel and the PyInstaller build (users never need Node); responsive PWA; live scan progress over SSE/WebSocket.
+
+Android: the UI is the PWA served by the server or local mode; scanning on the phone is done by an agent (Termux first, native app later), since a web page cannot read device files.
+
+Security: local mode binds to 127.0.0.1 only, random per-session token, origin/CSRF checks, destructive actions default to quarantine.
+
+- [ ] Local web server and REST API foundation (one API shared with the server)
+- [ ] Scan, review and clean flow
+- [ ] Quarantine and undo
+- [ ] History and diff
+- [ ] Rule and config editing
+- [ ] Security hardening
+- [ ] Packaging: built UI assets in wheel and PyInstaller binaries
+- [ ] Tests
 
 ## Phase 2 – Central server MVP
 - [ ] Python server (reusing the core) with versioned REST API and OpenAPI spec
@@ -61,7 +84,7 @@ Pure-Python 3.9+ package with no mandatory dependencies. Modules: `scanner`, `in
 - [ ] Enrollment token and per-device identity; TLS required; signed or mTLS tokens
 - [ ] Server-side job scheduler (per device, path, rule set)
 - [ ] Agent forwards audit and quarantine journals to the server
-- [ ] Basic web UI: device list, last scan, space usage
+- [ ] Server mode of the web UI: device list, last scan, space usage (extends the web UI above)
 
 ## Phase 3 – Index and search
 - [ ] Incremental indexing; one table for files across all devices and sources
@@ -96,6 +119,7 @@ Pure-Python 3.9+ package with no mandatory dependencies. Modules: `scanner`, `in
 3. Index DB: PostgreSQL only vs SQLite for small installs
 4. Licensing: the repo currently carries a LICENSE file; confirm it fits a possible business edition
 5. rclone on the server vs on agents (it is an external dependency today; the core promises no mandatory dependencies)
+6. Decided: web UI with Svelte + Vite + TypeScript, FastAPI as an optional extra, Android agent via Termux first and native app later
 
 ## Suggested milestones
 1. **M1:** Phase 0 – schema, config, SQLite state, history/diff
