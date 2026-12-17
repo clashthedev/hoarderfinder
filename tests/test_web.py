@@ -1,6 +1,7 @@
 """Browser-free integration tests for the optional web API."""
 import asyncio
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -67,6 +68,22 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         history = (await self.client.get("/api/v1/history", headers=self.headers)).json()
         self.assertEqual(history[0]["id"], events[-1]["scan_id"])
         self.assertEqual(history[0]["status"], "complete")
+
+    async def test_browse_and_system_status(self):
+        nested = self.scan_root / "nested"
+        nested.mkdir()
+        (self.scan_root / "file.tmp").write_text("not a directory", encoding="utf-8")
+        response = await self.client.get("/api/v1/browse", headers=self.headers,
+                                         params={"path": str(self.scan_root)})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["path"], str(self.scan_root))
+        self.assertEqual(response.json()["directories"], [{"name": "nested", "path": str(nested)}])
+        self.assertEqual((await self.client.get("/api/v1/browse", headers=self.headers,
+                                                params={"path": str(self.root / "missing")})).status_code, 404)
+        response = await self.client.get("/api/v1/system", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["device_id"], socket.gethostname())
+        self.assertIsInstance(response.json()["is_admin"], bool)
 
     async def test_invalid_missing_and_concurrent_scans(self):
         response = await self.client.post("/api/v1/scans", headers=self.headers,
