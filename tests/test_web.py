@@ -1,0 +1,117 @@
+"""Browser-free integration tests for the optional web API."""
+import asyncio
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import httpx
+    import fastapi
+except ImportError:
+    httpx = None
+
+if httpx:
+    from hoarderfinder.config import Config
+    from hoarderfinder.web import create_app
+
+
+@unittest.skipUnless(httpx, "requires the web extra and httpx")
+class WebAPITests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.scan_root = self.root / "scan"
+        self.scan_root.mkdir()
+        (self.scan_root / "example.tmp").write_text("temporary", encoding="utf-8")
+        self.origin = "http://127.0.0.1:12345"
+        app = create_app("secret", self.origin, Config(), str(self.root / "state.db"))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=self.origin)
+        self.headers = {"Authorization": "Bearer secret", "Origin": self.origin}
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.temp.cleanup()
+
+    async def test_token_origin_and_host(self):
+        path = "/api/v1/history"
+        self.assertEqual((await self.client.get(path)).status_code, 401)
+        self.assertEqual((await self.client.get(path, headers={"Authorization": "Bearer wrong"})).status_code, 401)
+        self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 200)
+        self.assertEqual((await self.client.get(path, headers={"Authorization": "Bearer secret",
+                                                               "Origin": "http://evil.example"})).status_code, 403)
+        self.assertEqual((await self.client.get(path, headers={"Authorization": "Bearer secret",
+                                                               "Origin": "null"})).status_code, 403)
+        self.assertEqual((await self.client.get(path, headers={"Authorization": "Bearer secret",
+                                                               "Host": "evil.example"})).status_code, 403)
+        self.assertEqual((await self.client.get("/api/v1/openapi.json")).status_code, 401)
+        spec = (await self.client.get("/api/v1/openapi.json", headers=self.headers)).json()
+        self.assertIn("/api/v1/scans", spec["paths"])
+        self.assertTrue(spec["paths"]["/api/v1/scans"]["post"]["security"])
+
+    async def test_scan_stream_results_and_history(self):
+        response = await self.client.post("/api/v1/scans", headers=self.headers,
+                                          json={"roots": [str(self.scan_root)]})
+        self.assertEqual(response.status_code, 202)
+        job_id = response.json()["id"]
+        response = await self.client.get(f"/api/v1/scans/{job_id}/events", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[-1]["status"], "complete")
+        self.assertIsNotNone(events[-1]["scan_id"])
+        response = await self.client.get(f"/api/v1/scans/{job_id}/results", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([x["path"] for x in response.json()], [str(self.scan_root / "example.tmp")])
+        history = (await self.client.get("/api/v1/history", headers=self.headers)).json()
+        self.assertEqual(history[0]["id"], events[-1]["scan_id"])
+        self.assertEqual(history[0]["status"], "complete")
+
+    async def test_invalid_missing_and_concurrent_scans(self):
+        response = await self.client.post("/api/v1/scans", headers=self.headers,
+                                          json={"roots": [str(self.root / "missing")]})
+        self.assertEqual(response.status_code, 400)
+        response = await self.client.post("/api/v1/scans", headers=self.headers, json={"roots": [""]})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual((await self.client.get("/api/v1/scans/missing/events", headers=self.headers)).status_code, 404)
+        entered, release = threading.Event(), threading.Event()
+        from hoarderfinder import web
+        original = web.run_scan
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test scan was not released")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(web, "run_scan", delayed):
+            try:
+                body = {"roots": [str(self.scan_root)]}
+                first = await self.client.post("/api/v1/scans", headers=self.headers, json=body)
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                self.assertEqual((await self.client.post("/api/v1/scans", headers=self.headers, json=body)).status_code, 409)
+                job_id = first.json()["id"]
+                self.assertEqual((await self.client.get(f"/api/v1/scans/{job_id}/results",
+                                                        headers=self.headers)).status_code, 409)
+            finally:
+                release.set()
+            response = await self.client.get(f"/api/v1/scans/{job_id}/events", headers=self.headers)
+            self.assertIn('"status": "complete"', response.text)
+
+    async def test_scan_failure_is_reported(self):
+        from hoarderfinder import web
+        with mock.patch.object(web, "run_scan", side_effect=OSError("scan failed")), \
+                self.assertLogs("hoarderfinder.web", level="ERROR"):
+            response = await self.client.post("/api/v1/scans", headers=self.headers,
+                                              json={"roots": [str(self.scan_root)]})
+            job_id = response.json()["id"]
+            response = await self.client.get(f"/api/v1/scans/{job_id}/events", headers=self.headers)
+            self.assertIn('"status": "failed"', response.text)
+            self.assertIn("scan failed", response.text)
+            self.assertEqual((await self.client.get(f"/api/v1/scans/{job_id}/results",
+                                                    headers=self.headers)).status_code, 409)
+
+
+if __name__ == "__main__":
+    unittest.main()

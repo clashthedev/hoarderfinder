@@ -19,6 +19,9 @@ classifiers = [
     "Topic :: Utilities",
 ]
 
+[project.optional-dependencies]
+web = ["fastapi>=0.95,<0.116", "uvicorn>=0.22,<0.36"]
+
 [project.scripts]
 hoarderfinder = "hoarderfinder.cli:main"
 
@@ -31,3 +34,6 @@ Issues = "https://github.com/clashthedev/hoarderfinder/issues"
 
 [tool.setuptools]
 packages = ["hoarderfinder"]
+
+[tool.setuptools.package-data]
+hoarderfinder = ["web_dist/*", "web_dist/assets/*"]

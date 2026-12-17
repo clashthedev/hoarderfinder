@@ -1,0 +1,11 @@
+{
+  "name": "HoarderFinder",
+  "short_name": "HoarderFinder",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f6f2",
+  "theme_color": "#183c38",
+  "icons": [
+    { "src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

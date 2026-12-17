@@ -14,6 +14,7 @@ Examples:
 
 ```bash
 hoarderfinder --gui                         # Open the Tk graphical interface
+hoarderfinder --web                         # Open the local web interface (web extra required)
 hoarderfinder                               # Scan Downloads, Desktop, Documents, cache, and temp
 hoarderfinder ~/Downloads --json            # Print a JSON report
 hoarderfinder --delete safe                 # Confirm before quarantining safe items
@@ -43,6 +44,26 @@ Items marked `safe` are not guaranteed to be disposable; review the selection be
 - Use `--read-only` or set `HOARDERFINDER_READONLY=1` to block deletion, restore, and purge operations, including library-level operations.
 
 ## Graphical interface and reports
+
+The web interface is optional: install a published wheel with `pip install "hoarderfinder[web]"`,
+then run `hoarderfinder --web`. It binds to a random port on `127.0.0.1` and opens a browser;
+keep the process running while using it. Scans are recorded in the local state database.
+The versioned API is under `/api/v1`; its OpenAPI document is `/api/v1/openapi.json` and requires
+the same per-session bearer token as every API request. This first page only scans and lists
+results; it does not delete files.
+
+For development from a checkout, install Node.js and Python, then run:
+
+```bash
+cd webui
+npm ci
+npm run build
+cd ..
+pip install -e ".[web]"
+hoarderfinder --web
+```
+
+Release CI builds the frontend before building the wheel, so wheel users do not need Node.js.
 
 The GUI groups scan results by category or folder. Each item and group can be included in or excluded from deletion. Double-click an item or use its context menu to open its containing folder. Only `safe` items are selected by default.
 
