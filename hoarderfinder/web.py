@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 import socket
 import threading
@@ -19,10 +20,12 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
+from . import audit, quarantine
 from .config import Config
 from .control import ScanControl
+from .deleter import delete_paths
 from .scanner import default_roots, local_items, run_scan
 from .state import StateStore
 
@@ -36,6 +39,33 @@ class ScanRequest(BaseModel):
 
 class ScanStarted(BaseModel):
     id: str
+
+
+class CleanRequest(BaseModel):
+    paths: List[str] = Field(..., min_items=1)
+    confirmed: StrictBool
+
+
+class CleanResult(BaseModel):
+    deleted: List[str]
+    errors: List[tuple[str, str]]
+    bytes_moved: int
+
+
+class QuarantineRequest(BaseModel):
+    path: str
+    confirmed: StrictBool
+
+
+class ConfirmRequest(BaseModel):
+    confirmed: StrictBool
+
+
+class QuarantineEntry(BaseModel):
+    id: str
+    ts: float
+    orig: str
+    size: int
 
 
 class ScanProgress(BaseModel):
@@ -83,6 +113,13 @@ class Job:
     error: Optional[str] = None
     scan_id: Optional[int] = None
     items: list = field(default_factory=list)
+    identities: dict = field(default_factory=dict)
+
+
+def _identity(path: str):
+    stat = os.lstat(path)
+    return (os.path.realpath(path), stat.st_dev, stat.st_ino, stat.st_mode,
+            stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 class ScanService:
@@ -90,7 +127,9 @@ class ScanService:
         self.config = config
         self.state_db = state_db
         self.lock = threading.Lock()
+        self.action_lock = threading.Lock()
         self.jobs: Dict[str, Job] = {}
+        self.cleaning = False
 
     def start(self, roots: List[str]) -> str:
         roots = roots or self.config.roots or default_roots()
@@ -99,8 +138,8 @@ class ScanService:
         if any(not p.strip() or not Path(p).is_dir() for p in roots):
             raise ValueError("Every scan root must be an existing directory")
         with self.lock:
-            if any(j.status == "running" for j in self.jobs.values()):
-                raise RuntimeError("A scan is already running")
+            if self.cleaning or any(j.status == "running" for j in self.jobs.values()):
+                raise RuntimeError("A scan or cleanup is already running")
             job = Job(uuid.uuid4().hex)
             self.jobs[job.id] = job
         threading.Thread(target=self._run, args=(job, roots), daemon=True).start()
@@ -116,8 +155,15 @@ class ScanService:
             with StateStore(self.state_db) as store:
                 result = run_scan(roots, self.config.rules, control=control, store=store, progress=progress)
                 items = local_items(result, self.config.rules, excludes=self.config.excludes)
+            identities = {}
+            for item in items:
+                try:
+                    identities[item.path] = _identity(item.path)
+                except OSError:
+                    pass
             with self.lock:
                 job.items = [item.to_dict() for item in items]
+                job.identities = identities
                 job.scan_id = result.scan_id
                 job.status = result.status
         except Exception as exc:
@@ -137,6 +183,59 @@ class ScanService:
     def history(self, limit: int):
         with StateStore(self.state_db) as store:
             return [asdict(info) for info in store.list_scans(limit)]
+
+    def clean(self, job_id: str, paths: List[str]):
+        with self.action_lock:
+            return self._clean(job_id, paths)
+
+    def _clean(self, job_id: str, paths: List[str]):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                raise HTTPException(404, "Scan not found")
+            if job.status != "complete":
+                raise HTTPException(409, "Only completed scans can be cleaned")
+            if self.cleaning or any(j.status == "running" for j in self.jobs.values()):
+                raise HTTPException(409, "A scan or cleanup is already running")
+            available = {item["path"] for item in job.items}
+            if len(set(paths)) != len(paths) or not set(paths).issubset(available):
+                raise HTTPException(400, "Selection must contain distinct items from this scan")
+            self.cleaning = True
+        try:
+            valid, errors = [], []
+            for path in paths:
+                try:
+                    if path not in job.identities or _identity(path) != job.identities[path]:
+                        raise ValueError("Item changed since the scan; scan again")
+                    valid.append(path)
+                except OSError:
+                    errors.append((path, "Item is no longer available; scan again"))
+                except ValueError as exc:
+                    errors.append((path, str(exc)))
+            try:
+                result = delete_paths(valid, mode="quarantine")
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            with self.lock:
+                deleted = set(result.deleted)
+                job.items = [item for item in job.items if item["path"] not in deleted]
+            return {"deleted": result.deleted, "errors": errors + result.errors, "bytes_moved": result.freed}
+        finally:
+            with self.lock:
+                self.cleaning = False
+
+    def quarantine_item(self, job_id: str, path: str):
+        result = self.clean(job_id, [path])
+        if result["errors"]:
+            raise HTTPException(409, result["errors"][0][1])
+
+    def quarantine_entries(self):
+        with self.action_lock:
+            return quarantine.read_journal()
+
+    def restore_item(self, entry_id: str):
+        with self.action_lock:
+            return quarantine.restore(entry_id)
 
 
 def create_api(service: ScanService) -> APIRouter:
@@ -185,9 +284,50 @@ def create_api(service: ScanService) -> APIRouter:
             raise HTTPException(409, "Scan failed")
         return items
 
+    @router.post("/scans/{job_id}/clean", response_model=CleanResult)
+    def clean_scan(job_id: str, body: CleanRequest):
+        if not body.confirmed:
+            raise HTTPException(400, "Confirmation is required")
+        return service.clean(job_id, body.paths)
+
     @router.get("/history", response_model=List[HistoryEntry])
     def history(limit: int = Query(20, ge=1, le=1000)):
         return service.history(limit)
+
+    @router.get("/settings")
+    def settings():
+        return {"read_only": audit.read_only()}
+
+    @router.get("/quarantine", response_model=List[QuarantineEntry])
+    def quarantine_list():
+        return service.quarantine_entries()
+
+    @router.post("/scans/{job_id}/quarantine")
+    def quarantine_scan_item(job_id: str, body: QuarantineRequest):
+        if not body.confirmed:
+            raise HTTPException(400, "Confirmation is required")
+        try:
+            service.quarantine_item(job_id, body.path)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        return {"path": body.path}
+
+    @router.post("/quarantine/{entry_id}/restore")
+    def restore_quarantine_item(entry_id: str, body: ConfirmRequest):
+        if not body.confirmed:
+            raise HTTPException(400, "Confirmation is required")
+        if entry_id == "last":
+            raise HTTPException(404, "Quarantine entry not found")
+        try:
+            return {"path": service.restore_item(entry_id)}
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     return router
 
