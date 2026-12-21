@@ -1,6 +1,7 @@
 """Browser-free integration tests for the optional web API."""
 import asyncio
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -23,6 +24,10 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        env = mock.patch.dict(os.environ, {"HOARDERFINDER_HOME": str(self.root / "home"),
+                                           "HOARDERFINDER_READONLY": "0"})
+        env.start()
+        self.addCleanup(env.stop)
         self.scan_root = self.root / "scan"
         self.scan_root.mkdir()
         (self.scan_root / "example.tmp").write_text("temporary", encoding="utf-8")
@@ -111,6 +116,84 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("scan failed", response.text)
             self.assertEqual((await self.client.get(f"/api/v1/scans/{job_id}/results",
                                                     headers=self.headers)).status_code, 409)
+
+    async def completed_scan(self):
+        response = await self.client.post("/api/v1/scans", headers=self.headers,
+                                          json={"roots": [str(self.scan_root)]})
+        job_id = response.json()["id"]
+        response = await self.client.get(f"/api/v1/scans/{job_id}/events", headers=self.headers)
+        self.assertIn('"status": "complete"', response.text)
+        return job_id
+
+    async def test_quarantine_and_restore_with_conflict_and_confirmation(self):
+        job_id = await self.completed_scan()
+        path = self.scan_root / "example.tmp"
+        endpoint = f"/api/v1/scans/{job_id}/quarantine"
+        self.assertEqual((await self.client.post(endpoint, headers=self.headers,
+                                                 json={"path": str(path), "confirmed": False})).status_code, 400)
+        self.assertEqual((await self.client.post(endpoint, headers=self.headers,
+                                                 json={"path": str(path)})).status_code, 422)
+        self.assertEqual((await self.client.post(endpoint, headers=self.headers,
+                                                 json={"path": str(self.root), "confirmed": True})).status_code, 400)
+        self.assertTrue(path.exists())
+        response = await self.client.post(endpoint, headers=self.headers,
+                                          json={"path": str(path), "confirmed": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(path.exists())
+        self.assertEqual((await self.client.get(f"/api/v1/scans/{job_id}/results",
+                                                headers=self.headers)).json(), [])
+        entries = (await self.client.get("/api/v1/quarantine", headers=self.headers)).json()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["orig"], str(path))
+        restore = f"/api/v1/quarantine/{entries[0]['id']}/restore"
+        self.assertEqual((await self.client.post(restore, headers=self.headers,
+                                                 json={"confirmed": False})).status_code, 400)
+        path.write_text("replacement", encoding="utf-8")
+        self.assertEqual((await self.client.post(restore, headers=self.headers,
+                                                 json={"confirmed": True})).status_code, 409)
+        self.assertEqual(path.read_text(encoding="utf-8"), "replacement")
+        path.unlink()
+        self.assertEqual((await self.client.post(restore, headers=self.headers,
+                                                 json={"confirmed": True})).status_code, 200)
+        self.assertEqual(path.read_text(encoding="utf-8"), "temporary")
+        self.assertEqual((await self.client.get("/api/v1/quarantine", headers=self.headers)).json(), [])
+        self.assertEqual((await self.client.post(restore, headers=self.headers,
+                                                 json={"confirmed": True})).status_code, 404)
+
+    async def test_read_only_and_authentication_block_mutations(self):
+        job_id = await self.completed_scan()
+        path = self.scan_root / "example.tmp"
+        endpoint = f"/api/v1/scans/{job_id}/quarantine"
+        body = {"path": str(path), "confirmed": True}
+        self.assertEqual((await self.client.post(endpoint, json=body)).status_code, 401)
+        with mock.patch.dict(os.environ, {"HOARDERFINDER_READONLY": "1"}):
+            settings = (await self.client.get("/api/v1/settings", headers=self.headers)).json()
+            self.assertTrue(settings["read_only"])
+            self.assertEqual((await self.client.post(endpoint, headers=self.headers, json=body)).status_code, 403)
+        self.assertEqual((await self.client.post(endpoint, headers=self.headers, json=body)).status_code, 200)
+        entry = (await self.client.get("/api/v1/quarantine", headers=self.headers)).json()[0]
+        restore = f"/api/v1/quarantine/{entry['id']}/restore"
+        with mock.patch.dict(os.environ, {"HOARDERFINDER_READONLY": "1"}):
+            self.assertEqual((await self.client.post(restore, headers=self.headers,
+                                                     json={"confirmed": True})).status_code, 403)
+        self.assertFalse(path.exists())
+        self.assertEqual(len((await self.client.get("/api/v1/quarantine", headers=self.headers)).json()), 1)
+
+    async def test_changed_scan_item_is_not_quarantined(self):
+        job_id = await self.completed_scan()
+        path = self.scan_root / "example.tmp"
+        path.write_text("changed since scan", encoding="utf-8")
+        response = await self.client.post(f"/api/v1/scans/{job_id}/quarantine", headers=self.headers,
+                                          json={"path": str(path), "confirmed": True})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(path.read_text(encoding="utf-8"), "changed since scan")
+        self.assertEqual((await self.client.get("/api/v1/quarantine", headers=self.headers)).json(), [])
+
+    async def test_web_cli_enables_read_only_before_serve(self):
+        from hoarderfinder import cli
+        from hoarderfinder import audit
+        with mock.patch("hoarderfinder.web.serve", side_effect=lambda *args: int(audit.read_only())):
+            self.assertEqual(cli.main(["--web", "--read-only"]), 1)
 
 
 if __name__ == "__main__":

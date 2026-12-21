@@ -49,8 +49,11 @@ The web interface is optional: install a published wheel with `pip install "hoar
 then run `hoarderfinder --web`. It binds to a random port on `127.0.0.1` and opens a browser;
 keep the process running while using it. Scans are recorded in the local state database.
 The versioned API is under `/api/v1`; its OpenAPI document is `/api/v1/openapi.json` and requires
-the same per-session bearer token as every API request. This first page only scans and lists
-results; it does not delete files.
+the same per-session bearer token as every API request. Review scan results individually or select
+several, then confirm before moving them to quarantine. Changed or unavailable items are reported
+instead of moved; rescan to review them again. Quarantined items can be restored from the same page.
+Quarantine does not free disk space until purged. Read-only mode disables both actions; restoring
+never intentionally overwrites an existing item.
 
 For development from a checkout, install Node.js and Python, then run:
 
@@ -68,6 +71,8 @@ Release CI builds the frontend before building the wheel, so wheel users do not 
 The GUI groups scan results by category or folder. Each item and group can be included in or excluded from deletion. Double-click an item or use its context menu to open its containing folder. Only `safe` items are selected by default.
 
 The CLI supports path patterns with repeatable `--exclude '*/project/*'`, interactive review with `-i`, and navigable HTML reports with `--html report.html`. Use `--json` for machine-readable output.
+
+For local inventory space usage, run `hoarderfinder ~/Documents --usage` (add `--json` for structured output). This read-only report includes unflagged files and groups bytes and entry counts by immediate containing folder, lowercase file extension, and modification age: 0–29, 30–179, 180–364, or 365+ days. Future timestamps are in the youngest group; missing timestamps are unknown. Folder groups are exclusive, not recursive. Overlapping scan roots are counted once. Each inventoried build-artifact directory is one entry in its own folder, with type `(artifact directory)` and unknown age because its contents are not individually inventoried. Exclusions apply to inventoried paths, not individual files inside such directories. Skipped VCS folders, symlinks, and unreadable files are not included, so totals represent inventoried logical bytes, not necessarily disk usage. Cancelled reports are partial. `--usage` supports `--record` and `--resume`, but not Android, rclone, HTML, or deletion actions.
 
 ## Administrator privileges
 
