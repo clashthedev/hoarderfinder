@@ -1,7 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
 
-  type Progress = { id: string; status: string; path: string | null; error: string | null; scan_id: number | null };
+  type Progress = {
+    id: string;
+    status: string;
+    path: string | null;
+    error: string | null;
+    scan_id: number | null;
+    phase: string | null;
+    files_processed: number;
+    total_files: number | null;
+  };
   type Item = {
     path: string;
     size: number;
@@ -18,7 +27,7 @@
   type ResultRow =
     | { kind: 'directory'; group: PathGroup; depth: number; items: Item[] }
     | { kind: 'item'; item: Item; depth: number };
-  type Slice = { label: string; count: number; color: string };
+  type Slice = { label: string; count: number; bytes: number; color: string };
 
   const fragment = new URLSearchParams(location.hash.slice(1));
   const supplied = fragment.get('token');
@@ -28,11 +37,21 @@
   }
   const token = sessionStorage.getItem('hoarderfinder-token') || '';
 
-  const colors = ['#d97841', '#657e58', '#d2ad54', '#58768a', '#9d6d75', '#768b89', '#a87f51'];
+  const colors = ['#248a78', '#6b9dc0', '#d3ad6c', '#a294bd', '#b5c6c0', '#9d6d75', '#768b89'];
   const photoExtensions = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.tif', '.tiff', '.bmp', '.avif']);
   const videoExtensions = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.mpeg', '.mpg', '.m4v']);
   const documentExtensions = new Set(['.pdf', '.doc', '.docx', '.odt', '.rtf', '.txt', '.md', '.xls', '.xlsx', '.ppt', '.pptx', '.csv']);
   const archiveExtensions = new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz', '.iso']);
+  const categoryTranslations: Record<string, string> = {
+    'Temporary files': 'File temporanei',
+    'Large files': 'File di grandi dimensioni',
+    'Build/cache artifacts': 'Cache e cartelle di build',
+    Duplicates: 'Duplicati',
+    'Empty folders': 'Cartelle vuote',
+    'Old downloads': 'Download datati',
+    'Old logs': 'Log datati',
+    'Downloaded installers': 'Programmi di installazione scaricati'
+  };
 
   let system: { device_id: string; is_admin: boolean } | null = null;
   let rootDirectories: Directory[] = [];
@@ -46,6 +65,9 @@
   let groupBy: 'category' | 'path' = 'category';
   let browseBusy = '';
   let busy = false;
+  let activeScanId: string | null = null;
+  let cancelRequested = false;
+  let mascotMode: 'scan' | 'doors' = 'scan';
   let progress: Progress | null = null;
   let results: Item[] = [];
   let historyEntries: HistoryEntry[] = [];
@@ -148,6 +170,7 @@
         body: JSON.stringify({ roots: selectedRoots })
       });
       const { id } = await response.json();
+      activeScanId = id;
       const stream = await api(`/api/v1/scans/${id}/events`);
       if (!stream.body) throw new Error('Flusso di avanzamento non disponibile.');
       const reader = stream.body.getReader();
@@ -171,6 +194,20 @@
       error = e instanceof Error ? e.message : 'Si è verificato un errore inatteso.';
     } finally {
       busy = false;
+      activeScanId = null;
+      cancelRequested = false;
+    }
+  }
+
+  async function cancel(): Promise<void> {
+    if (!activeScanId || !busy || cancelRequested) return;
+    cancelRequested = true;
+    error = '';
+    try {
+      progress = await (await api(`/api/v1/scans/${activeScanId}/cancel`, { method: 'POST' })).json();
+    } catch (e) {
+      cancelRequested = false;
+      error = e instanceof Error ? e.message : 'Impossibile interrompere la scansione.';
     }
   }
 
@@ -214,30 +251,51 @@
     const query = search.trim().toLocaleLowerCase();
     return !query || `${item.path} ${item.category} ${item.reason}`.toLocaleLowerCase().includes(query);
   });
-  $: categorySlices = makeSlices(filteredResults.map((item) => item.category));
-  $: typeSlices = makeSlices(filteredResults.map(fileType).filter((type): type is string => type !== null));
+  $: categorySlices = makeSlices(filteredResults, (item) => categoryLabel(item.category));
+  $: typeSlices = makeSlices(filteredResults.filter((item) => fileType(item) !== null), (item) => fileType(item) || 'Altri file');
   $: directoryRows = flattenDirectories(rootDirectories, directoryChildren, expandedDirectories);
   $: pathRows = flattenGroups(buildPathGroups(filteredResults), collapsedGroups);
   $: categoryGroups = Array.from(new Set(filteredResults.map((item) => item.category))).sort((a, b) => a.localeCompare(b));
 
-  function makeSlices(labels: string[]): Slice[] {
-    const counts = new Map<string, number>();
-    for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1);
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([label, count], index) => ({ label, count, color: colors[index % colors.length] }));
+  function makeSlices(items: Item[], labelFor: (item: Item) => string): Slice[] {
+    const totals = new Map<string, { count: number; bytes: number }>();
+    for (const item of items) {
+      const label = labelFor(item);
+      const current = totals.get(label) || { count: 0, bytes: 0 };
+      current.count += 1;
+      current.bytes += item.size;
+      totals.set(label, current);
+    }
+    return [...totals.entries()]
+      .sort((a, b) => b[1].bytes - a[1].bytes || b[1].count - a[1].count || a[0].localeCompare(b[0]))
+      .map(([label, total], index) => ({ label, ...total, color: colors[index % colors.length] }));
   }
 
   function pieBackground(slices: Slice[]): string {
-    const total = slices.reduce((sum, slice) => sum + slice.count, 0);
+    const totalBytes = slices.reduce((sum, slice) => sum + slice.bytes, 0);
+    const total = totalBytes || slices.reduce((sum, slice) => sum + slice.count, 0);
     if (!total) return '#e7e4dc';
     let cursor = 0;
     const stops = slices.map((slice) => {
       const start = cursor;
-      cursor += (slice.count / total) * 100;
+      cursor += ((totalBytes ? slice.bytes : slice.count) / total) * 100;
       return `${slice.color} ${start}% ${cursor}%`;
     });
     return `conic-gradient(${stops.join(', ')})`;
+  }
+
+  function slicePercent(slices: Slice[], slice: Slice): number {
+    const totalBytes = slices.reduce((sum, entry) => sum + entry.bytes, 0);
+    const total = totalBytes || slices.reduce((sum, entry) => sum + entry.count, 0);
+    return total ? Math.round(((totalBytes ? slice.bytes : slice.count) / total) * 100) : 0;
+  }
+
+  function fileName(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
+
+  function categoryLabel(category: string): string {
+    return categoryTranslations[category] || category;
   }
 
   function flattenDirectories(
@@ -334,33 +392,24 @@
 
 <svelte:head>
   <meta name="description" content="Scansiona cartelle locali e consulta i file da esaminare." />
-  <meta name="theme-color" content="#202521" />
+  <meta name="theme-color" content="#f5f7f9" />
 </svelte:head>
 
 <header class="topbar">
   <div class="brand">
-    <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
-      <path d="M9 19 5 7l17 7c7-3 15-3 22 0l15-7-4 15c4 8 3 19-2 26-5 7-13 11-21 11S16 55 11 48C5 39 5 28 9 19Z" fill="#d9a25e" stroke="#181d1b" stroke-width="3" stroke-linejoin="round" />
-      <path d="m9 24 13-7 10 5 10-5 13 7-5 13-11-3-7 7-7-7-11 3Z" fill="#272b28" />
-      <circle cx="23" cy="27" r="3" fill="#f3e8cd" /><circle cx="41" cy="27" r="3" fill="#f3e8cd" />
-      <path d="m27 40 5-3 5 3-5 5Z" fill="#272b28" /><path d="m26 47 6-2 6 2-6 5Z" fill="#ad4e3e" />
-      <path d="m7 12 11 5m39-5-10 5" stroke="#272b28" stroke-width="3" stroke-linecap="round" />
-      <path d="M9 17c7-7 28-10 46 0-5-11-14-14-23-14S14 7 9 17Z" fill="#333c37" stroke="#181d1b" stroke-width="3" />
-    </svg>
+    <span class="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 32 32"><path d="M5 11 4 4l7 3m16 4 1-7-7 3" fill="#b9c9bd" stroke="#234b40" stroke-width="1.5"/><ellipse cx="16" cy="14" rx="11" ry="9" fill="#c6d5c8"/><rect x="6" y="10" width="9" height="5" rx="2" fill="#172427"/><rect x="17" y="10" width="9" height="5" rx="2" fill="#172427"/><path d="M15 12h2" stroke="#172427" stroke-width="2"/><ellipse cx="16" cy="17" rx="5" ry="3" fill="#f3f1df"/><path d="m14 16 2-1 2 1-2 2z" fill="#243630"/><path d="M8 30v-6l4-3h8l4 3v6" fill="#182229"/><path d="m13 21 3 6 3-6" fill="#fff"/><path d="m16 22 2 2-2 5-2-5z" fill="#58a991"/></svg></span>
     <span>Hoarder<span class="brand-accent">Finder</span></span>
   </div>
-  <div class="topbar-meta"><span class="live-dot"></span> SCANSIONE LOCALE</div>
+  <nav class="topnav" aria-label="Navigazione"><span class="active">Panoramica</span></nav>
+  <div class="topbar-meta"><span class="live-dot"></span> MODALITÀ LOCALE</div>
 </header>
 
 <main class="layout">
   <aside class="sidebar" aria-label="Selezione cartelle">
-    <div class="section-title"><span class="step">01</span><h2>Sorgenti</h2></div>
-    <p class="muted small">Scegli una o più cartelle da controllare sul dispositivo locale.</p>
+    <div class="side-heading"><h2>Percorsi</h2><span>{selectedRoots.length} selezionati</span></div>
+    <p class="hint">Scegli le cartelle da includere nella scansione.</p>
 
-    <div class="device-label">
-      <span class="device-icon" aria-hidden="true">▣</span>
-      <span>{system?.device_id || 'Dispositivo locale'}</span>
-    </div>
+    <div class="side-label">Questo dispositivo · {system?.device_id || 'locale'}</div>
 
     {#if browseBusy === 'filesystem' && rootDirectories.length === 0}
       <p class="muted small" role="status">Lettura dei volumi…</p>
@@ -385,7 +434,7 @@
             on:change={() => toggleRoot(directory.path)}
           />
           <span class="folder-icon" aria-hidden="true">▰</span>
-          <span class="tree-path">{directory.path}</span>
+          <span class="tree-path" title={directory.path}>{directory.name || directory.path}</span>
         </div>
         {#if expandedDirectories.has(directory.path) && (directoryChildren[directory.path]?.length || 0) === 0}
           <p class="tree-empty" style={`--depth:${directory.depth + 1}`}>Nessuna sottocartella</p>
@@ -417,33 +466,52 @@
       {/if}
     </div>
 
-    <button class="scan-button" type="button" on:click={start} disabled={busy || !token}>
-      <span aria-hidden="true">{busy ? '◌' : '⌕'}</span>
-      {busy ? 'Scansione in corso…' : 'Avvia scansione'}
-    </button>
-    <p class="privacy-note"><span aria-hidden="true">⌑</span> Nessun file viene eliminato.</p>
+    <div class="side-note"><strong>ⓘ Controlli tu cosa scansionare</strong>Puoi scegliere più cartelle o inserire un percorso completo.</div>
+    <p class="privacy-note"><span aria-hidden="true">⌑</span> La scansione non modifica né elimina i file.</p>
   </aside>
 
   <section class="dashboard">
     <div class="welcome-row">
-      <div>
-        <p class="eyebrow">IL TUO SPAZIO, SOTTO INDAGINE</p>
-        <h1>Facciamo luce<br />sui tuoi file.</h1>
-        <p class="welcome-copy">Trova file che potresti voler rivedere. La scelta resta sempre tua.</p>
+      <div class="heading">
+        <div><h1>Analisi dello spazio</h1><p>Seleziona i percorsi, avvia la scansione ed esplora i risultati.</p></div>
+        <div class="heading-actions">
+          {#if busy}
+            <button type="button" class="btn danger" on:click={cancel} disabled={cancelRequested}>
+              {cancelRequested ? 'Interruzione…' : 'Interrompi scansione'}
+            </button>
+          {:else}
+            <button type="button" class="btn primary" on:click={start} disabled={!token}>
+              <span aria-hidden="true">⌕</span> Avvia scansione
+            </button>
+          {/if}
+        </div>
       </div>
-      <div class:searching={busy} class="mascot-card" aria-label={busy ? 'Il detective sta cercando' : 'Detective HoarderFinder'}>
-        <svg viewBox="0 0 240 180" role="img" aria-labelledby="detective-title">
+      <div class="paths">
+        <div class="paths-title"><strong>{selectedRoots.length || 'Predefiniti'}</strong><span>{selectedRoots.length ? 'percorsi selezionati' : 'percorsi configurati'}</span></div>
+        <div class="chips">
+          {#if selectedRoots.length}
+            {#each selectedRoots as path (path)}
+              <span class="chip"><span aria-hidden="true">▰</span><span>{path}</span><button type="button" aria-label={`Rimuovi ${path}`} on:click={() => toggleRoot(path)}>×</button></span>
+            {/each}
+          {:else}
+            <span class="chip default-chip">Verranno usate le cartelle predefinite disponibili.</span>
+          {/if}
+        </div>
+      </div>
+      <div class:searching={busy} class:doors={mascotMode === 'doors'} class="mascot-card" aria-label={busy ? 'Il detective sta cercando' : 'Detective HoarderFinder'}>
+        <div class="mascot-scene">
+        <svg class="detective-art" viewBox="0 0 240 180" role="img" aria-labelledby="detective-title">
           <title id="detective-title">Procione detective con cappello e cravatta</title>
           <ellipse cx="123" cy="160" rx="72" ry="9" fill="#202521" opacity=".12" />
-          <path class="search-beam" d="M172 70c28-12 45 4 52 24-20-4-37 0-48 18Z" fill="#e1ae55" opacity=".38" />
-          <path d="M91 111c-20 1-30 14-28 30 3 17 20 24 36 16l8-15Z" fill="#d7a260" stroke="#272b28" stroke-width="4" />
+          <path class="search-beam" d="M172 70c28-12 45 4 52 24-20-4-37 0-48 18Z" fill="#a5dbc6" opacity=".38" />
+          <path d="M91 111c-20 1-30 14-28 30 3 17 20 24 36 16l8-15Z" fill="#aebbb0" stroke="#272b28" stroke-width="4" />
           <path d="M75 132c9 1 17 6 21 15m-24-4 13 7" fill="none" stroke="#272b28" stroke-width="5" stroke-linecap="round" />
-          <path d="M86 89c1-21 17-39 39-39 26 0 44 20 43 47l-6 30c-4 20-20 34-40 34-21 0-37-15-41-34Z" fill="#d9a25e" stroke="#272b28" stroke-width="4" />
+          <path d="M86 89c1-21 17-39 39-39 26 0 44 20 43 47l-6 30c-4 20-20 34-40 34-21 0-37-15-41-34Z" fill="#aebbb0" stroke="#272b28" stroke-width="4" />
           <path d="m87 102 20-12 18 7 17-7 23 13-7 21-18-5-15 13-14-13-19 5Z" fill="#272b28" />
           <ellipse cx="111" cy="107" rx="4" ry="5" fill="#f4ead4" /><ellipse cx="145" cy="107" rx="4" ry="5" fill="#f4ead4" />
           <path d="m123 125 7-4 7 4-7 7Z" fill="#272b28" />
-          <path d="m120 138 10-4 10 4-10 9Z" fill="#ab4b3b" stroke="#272b28" stroke-width="2" />
-          <path d="M94 56 84 34l29 10c13-6 30-7 45-1l25-9-9 27" fill="#d9a25e" stroke="#272b28" stroke-width="4" stroke-linejoin="round" />
+          <path d="m120 138 10-4 10 4-10 9Z" fill="#326b5e" stroke="#272b28" stroke-width="2" />
+          <path d="M94 56 84 34l29 10c13-6 30-7 45-1l25-9-9 27" fill="#aebbb0" stroke="#272b28" stroke-width="4" stroke-linejoin="round" />
           <path d="M82 45c10-21 27-32 48-32 24 0 40 12 52 33-27-12-72-13-100-1Z" fill="#354039" stroke="#272b28" stroke-width="4" />
           <path d="M78 47c28-10 76-10 105 0" fill="none" stroke="#272b28" stroke-width="6" stroke-linecap="round" />
           <path d="M100 153 89 167m56-15 12 14" stroke="#272b28" stroke-width="7" stroke-linecap="round" />
@@ -453,7 +521,23 @@
             <circle cx="187" cy="118" r="10" fill="none" stroke="#d9a25e" stroke-width="3" />
           </g>
         </svg>
-        <span class="mascot-caption">{busy ? 'Ricerca in corso' : 'Detective Hoarder'}</span>
+        <svg class="doors-art" viewBox="0 0 230 122" aria-hidden="true">
+          <path d="M0 21h230v63L0 67z" fill="#244a42" />
+          <path d="M0 67 230 84v38H0z" fill="#315c50" />
+          <path d="M0 68 230 85M0 87l230 21M0 101l230 21" fill="none" stroke="#8ab5a3" stroke-opacity=".28" />
+          <g class="door-run"><g class="animated-door" transform="translate(0 0)"><path d="M0 30h32v66H0z" fill="#d4b37e" stroke="#f0e2c4" stroke-width="2"/><path d="M5 36h22v54H5z" fill="#866d4e"/><circle cx="23" cy="64" r="2" fill="#f5d992"/></g><g class="animated-door" transform="translate(82 8)"><path d="M0 30h32v66H0z" fill="#d4b37e" stroke="#f0e2c4" stroke-width="2"/><path d="M5 36h22v54H5z" fill="#866d4e"/><circle cx="23" cy="64" r="2" fill="#f5d992"/></g></g>
+          <g class="door-run second"><g class="animated-door"><path d="M0 30h32v66H0z" fill="#d4b37e" stroke="#f0e2c4" stroke-width="2"/><path d="M5 36h22v54H5z" fill="#866d4e"/><circle cx="23" cy="64" r="2" fill="#f5d992"/></g><g class="animated-door" transform="translate(82 8)"><path d="M0 30h32v66H0z" fill="#d4b37e" stroke="#f0e2c4" stroke-width="2"/><path d="M5 36h22v54H5z" fill="#866d4e"/><circle cx="23" cy="64" r="2" fill="#f5d992"/></g></g>
+        </svg>
+        </div>
+        <div class="mascot-copy">
+          <div class="mascot-eyebrow">Detective HoarderFinder</div>
+          <h2>{mascotMode === 'scan' ? 'Il detective è sulle tracce dei file' : 'Un corridoio, due porte alla volta'}</h2>
+          <p>{mascotMode === 'scan' ? 'La scansione inventaria i percorsi selezionati e analizza i candidati senza modificare i file.' : 'Animazione dimostrativa: il procione resta fermo mentre le porte scorrono. Nessun file viene aperto o modificato.'}</p>
+        </div>
+        <div class="mascot-buttons" role="group" aria-label="Animazione della mascotte">
+          <button type="button" aria-pressed={mascotMode === 'scan'} on:click={() => mascotMode = 'scan'}>⌕ Ricerca</button>
+          <button type="button" aria-pressed={mascotMode === 'doors'} on:click={() => mascotMode = 'doors'}>Porte · demo</button>
+        </div>
       </div>
     </div>
 
@@ -476,7 +560,7 @@
       <article class="stat-card">
         <span class="stat-label">ULTIMA SCANSIONE</span>
         <strong class="date-stat">{date(latestScan?.finished)}</strong>
-        <span class="stat-foot">{latestScan ? `${latestScan.item_count} elementi registrati` : 'Nessuna scansione registrata'}</span>
+        <span class="stat-foot">{latestScan ? `${latestScan.item_count} ${latestScan.item_count === 1 ? 'elemento registrato' : 'elementi registrati'}` : 'Nessuna scansione registrata'}</span>
       </article>
     </div>
 
@@ -495,50 +579,65 @@
     {#if busy && progress}
       <div class="progress-panel" aria-live="polite">
         <span class="spinner" aria-hidden="true"></span>
-        <div><strong>Il detective è al lavoro</strong><p>{progress.path || 'Preparazione della scansione…'}</p></div>
-        <span class="progress-state">IN CORSO</span>
+        <div class="progress-copy">
+          <strong>{progress.phase === 'hashing' ? 'Verifica dei candidati duplicati' : 'Inventario delle cartelle'}</strong>
+          <p>{progress.path || 'Preparazione della scansione…'}</p>
+          <small>
+            {#if progress.phase === 'hashing' && progress.total_files !== null}
+              {progress.files_processed} / {progress.total_files} prefissi letti per i candidati duplicati
+            {:else}
+              {progress.files_processed} {progress.files_processed === 1 ? 'file inventariato' : 'file inventariati'} · totale non stimabile senza una scansione preliminare
+            {/if}
+            · Tempo residuo non stimabile con affidabilità
+          </small>
+        </div>
+        {#if !cancelRequested}<button type="button" class="btn danger" on:click={cancel}>Interrompi</button>{/if}
+        <span class="progress-state">{cancelRequested ? 'ARRESTO IN CORSO' : 'IN CORSO'}</span>
       </div>
+    {/if}
+    {#if progress?.status === 'cancelled' && results.length > 0}
+      <div class="partial-result-note" role="status">Scansione interrotta · {results.length} {results.length === 1 ? 'risultato parziale raccolto' : 'risultati parziali raccolti'} fino all’interruzione.</div>
     {/if}
     {#if error}<p class="error error-banner" role="alert">{error}</p>{/if}
 
     {#if results.length > 0}
       <div class="charts-grid">
         <article class="chart-card">
-          <div class="card-heading"><div><p class="eyebrow">CLASSIFICAZIONE</p><h2>Cosa è emerso</h2></div><span class="chart-total">{filteredResults.length}</span></div>
+          <div class="card-heading"><div><p class="eyebrow">PER SPAZIO OCCUPATO</p><h2>Categorie di pulizia</h2></div><span class="chart-total">{size(totalBytes)}</span></div>
           {#if categorySlices.length}
             <div class="chart-content">
               <div class="pie" style={`background:${pieBackground(categorySlices)}`} role="img" aria-label="Distribuzione per categoria">
-                <span>{filteredResults.length}<small>elementi</small></span>
+                <span>{size(categorySlices.reduce((sum, slice) => sum + slice.bytes, 0))}<small>in esame</small></span>
               </div>
               <ul class="legend">
                 {#each categorySlices as slice (slice.label)}
-                  <li><span class="legend-dot" style={`--slice:${slice.color}`}></span><span>{slice.label}</span><strong>{slice.count}</strong></li>
+                  <li><span class="legend-dot" style={`--slice:${slice.color}`}></span><span>{slice.label}</span><strong>{slicePercent(categorySlices, slice)}%</strong></li>
                 {/each}
               </ul>
             </div>
           {:else}<p class="chart-empty">Nessun dato di categoria disponibile.</p>{/if}
         </article>
         <article class="chart-card">
-          <div class="card-heading"><div><p class="eyebrow">TIPOLOGIA</p><h2>Tipi di file</h2></div><span class="chart-total">{typeSlices.reduce((sum, slice) => sum + slice.count, 0)}</span></div>
+          <div class="card-heading"><div><p class="eyebrow">PER SPAZIO OCCUPATO</p><h2>Tipologie di file</h2></div><span class="chart-total">{size(typeSlices.reduce((sum, slice) => sum + slice.bytes, 0))}</span></div>
           {#if typeSlices.length}
             <div class="chart-content">
               <div class="pie" style={`background:${pieBackground(typeSlices)}`} role="img" aria-label="Distribuzione per tipologia di file">
-                <span>{typeSlices.reduce((sum, slice) => sum + slice.count, 0)}<small>file</small></span>
+                <span>{size(typeSlices.reduce((sum, slice) => sum + slice.bytes, 0))}<small>file</small></span>
               </div>
               <ul class="legend">
                 {#each typeSlices as slice (slice.label)}
-                  <li><span class="legend-dot" style={`--slice:${slice.color}`}></span><span>{slice.label}</span><strong>{slice.count}</strong></li>
+                  <li><span class="legend-dot" style={`--slice:${slice.color}`}></span><span>{slice.label}</span><strong>{slicePercent(typeSlices, slice)}%</strong></li>
                 {/each}
               </ul>
             </div>
-            <p class="chart-note">Tipologia ricavata dall’estensione dei candidati file; le cartelle non sono incluse.</p>
+            <p class="chart-note">Tipologia ricavata dall’estensione; cartelle e file senza estensione sono esclusi.</p>
           {:else}<p class="chart-empty">Nessun file classificabile per tipologia.</p>{/if}
         </article>
       </div>
 
       <section class="results-section" aria-labelledby="results-title">
         <div class="results-header">
-          <div><p class="eyebrow">RISULTATI REALI DELLA SCANSIONE</p><h2 id="results-title">Elementi da rivedere</h2></div>
+          <div><p class="eyebrow">RISULTATI DELLA SCANSIONE</p><h2 id="results-title">Elementi da rivedere</h2></div>
           <span class="result-count">{filteredResults.length} / {results.length}</span>
         </div>
         <div class="result-toolbar">
@@ -546,10 +645,12 @@
             <span aria-hidden="true">⌕</span>
             <input aria-label="Cerca nei risultati" bind:value={search} placeholder="Cerca nome, percorso o categoria…" />
           </label>
-          <div class="view-switch" role="group" aria-label="Raggruppa i risultati">
-            <button type="button" class:active={groupBy === 'category'} aria-pressed={groupBy === 'category'} on:click={() => groupBy = 'category'}>Categoria</button>
-            <button type="button" class:active={groupBy === 'path'} aria-pressed={groupBy === 'path'} on:click={() => groupBy = 'path'}>Percorso</button>
-          </div>
+          <label class="group-select">Raggruppa per
+            <select class="select" bind:value={groupBy} aria-label="Raggruppa i risultati">
+              <option value="category">Categoria</option>
+              <option value="path">Percorso</option>
+            </select>
+          </label>
         </div>
 
         {#if selectedItems.size}
@@ -558,57 +659,57 @@
 
         {#if filteredResults.length === 0}
           <p class="empty-state">{results.length ? 'Nessun risultato corrisponde alla ricerca.' : 'La scansione è completa: nessun elemento classificato.'}</p>
-        {:else if groupBy === 'category'}
-          <div class="result-groups">
-            {#each categoryGroups as category (category)}
-              {@const groupItems = filteredResults.filter((item) => item.category === category)}
-              <section class="result-group">
-                <div class="group-heading">
-                  <label><input type="checkbox" checked={allSelected(groupItems)} on:change={() => toggleItems(groupItems)} aria-label={`Seleziona tutti gli elementi di ${category}`} /><span>{category}</span></label>
-                  <span>{groupItems.length} elementi</span>
-                </div>
-                {#each groupItems as item (item.path)}
-                  <article class="result-item">
-                    <label class="item-check"><input type="checkbox" checked={selectedItems.has(item.path)} on:change={() => toggleItem(item.path)} aria-label={`Seleziona ${item.path}`} /></label>
-                    <div class="item-main">
-                      <div class="item-tags"><span class:tag-safe={item.safety === 'safe'} class:tag-review={item.safety !== 'safe'} class="safety-tag">{item.safety === 'safe' ? 'Basso rischio' : 'Da esaminare'}</span>{#if item.needs_admin}<span class="admin-tag">Richiede privilegi</span>{/if}</div>
-                      <p class="item-path">{item.path}</p>
-                      <p class="item-reason">{item.reason}</p>
-                    </div>
-                    <strong class="item-size">{size(item.size)}</strong>
-                  </article>
-                {/each}
-              </section>
-            {/each}
-          </div>
         {:else}
-          <div class="result-groups path-groups">
-            {#each pathRows as row}
-              {#if row.kind === 'directory'}
-                <div class="path-group-heading" style={`--depth:${row.depth}`}>
-                  <button type="button" class="tree-toggle" aria-label={`Comprimi o espandi ${row.group.path}`} aria-expanded={!collapsedGroups.has(row.group.path)} on:click={() => toggleGroup(row.group)}>{collapsedGroups.has(row.group.path) ? '+' : '−'}</button>
-                  <input type="checkbox" checked={allSelected(row.items)} on:change={() => toggleItems(row.items)} aria-label={`Seleziona tutti gli elementi in ${row.group.path}`} />
-                  <span class="group-path">{row.group.path}</span>
-                  <span class="group-count">{row.items.length}</span>
-                </div>
+          <div class="table-wrap">
+            <table class="results-table">
+              <thead><tr><th class="col-name">Nome / percorso</th><th class="col-size">Dimensione</th><th class="col-risk">Valutazione</th><th class="col-reason">Motivo</th><th class="col-admin">Accesso</th></tr></thead>
+              {#if groupBy === 'category'}
+                {#each categoryGroups as category (category)}
+                  {@const groupItems = filteredResults.filter((item) => item.category === category)}
+                  <tbody>
+                    <tr class="group-row">
+                      <td><div class="name"><input type="checkbox" checked={allSelected(groupItems)} on:change={() => toggleItems(groupItems)} aria-label={`Seleziona tutti gli elementi di ${categoryLabel(category)}`} /><span class="group-title">{categoryLabel(category)}<span class="count">· {groupItems.length} {groupItems.length === 1 ? 'elemento' : 'elementi'}</span></span></div></td>
+                      <td>{size(groupItems.reduce((sum, item) => sum + item.size, 0))}</td><td></td><td></td><td></td>
+                    </tr>
+                    {#each groupItems as item (item.path)}
+                      <tr>
+                        <td><div class="name"><input type="checkbox" checked={selectedItems.has(item.path)} on:change={() => toggleItem(item.path)} aria-label={`Seleziona ${item.path}`} /><span class="file-icon">▧</span><span class="file-detail"><strong>{fileName(item.path)}</strong><span class="path-sub">{item.path}</span></span></div></td>
+                        <td>{size(item.size)}</td>
+                        <td><span class:safe={item.safety === 'safe'} class="badge">{item.safety === 'safe' ? 'Più sicuro' : 'Da esaminare'}</span></td>
+                        <td>{item.reason}</td><td>{item.needs_admin ? 'Amministratore' : 'Disponibile'}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                {/each}
               {:else}
-                <article class="result-item path-item" style={`--depth:${row.depth}`}>
-                  <label class="item-check"><input type="checkbox" checked={selectedItems.has(row.item.path)} on:change={() => toggleItem(row.item.path)} aria-label={`Seleziona ${row.item.path}`} /></label>
-                  <div class="item-main">
-                    <div class="item-tags"><span class:tag-safe={row.item.safety === 'safe'} class:tag-review={row.item.safety !== 'safe'} class="safety-tag">{row.item.safety === 'safe' ? 'Basso rischio' : 'Da esaminare'}</span>{#if row.item.needs_admin}<span class="admin-tag">Richiede privilegi</span>{/if}</div>
-                    <p class="item-path">{row.item.path}</p>
-                    <p class="item-reason">{row.item.category} · {row.item.reason}</p>
-                  </div>
-                  <strong class="item-size">{size(row.item.size)}</strong>
-                </article>
+                <tbody>
+                  {#each pathRows as row}
+                    {#if row.kind === 'directory'}
+                      <tr class="group-row path-group">
+                        <td colspan="5"><div class="name path-name" style={`--depth:${row.depth}`}>
+                          <button type="button" class="tree-toggle" aria-label={`Comprimi o espandi ${row.group.path}`} aria-expanded={!collapsedGroups.has(row.group.path)} on:click={() => toggleGroup(row.group)}>{collapsedGroups.has(row.group.path) ? '▸' : '▾'}</button>
+                          <input type="checkbox" checked={allSelected(row.items)} on:change={() => toggleItems(row.items)} aria-label={`Seleziona tutti gli elementi in ${row.group.path}`} />
+                          <span class="group-title">{row.group.path}<span class="count">· {row.items.length} {row.items.length === 1 ? 'elemento' : 'elementi'}</span></span>
+                        </div></td>
+                      </tr>
+                    {:else}
+                      <tr>
+                        <td><div class="name path-name" style={`--depth:${row.depth + 1}`}><input type="checkbox" checked={selectedItems.has(row.item.path)} on:change={() => toggleItem(row.item.path)} aria-label={`Seleziona ${row.item.path}`} /><span class="file-icon">▧</span><span class="file-detail"><strong>{fileName(row.item.path)}</strong><span class="path-sub">{row.item.path}</span></span></div></td>
+                        <td>{size(row.item.size)}</td>
+                        <td><span class:safe={row.item.safety === 'safe'} class="badge">{row.item.safety === 'safe' ? 'Più sicuro' : 'Da esaminare'}</span></td>
+                        <td>{row.item.category} · {row.item.reason}</td><td>{row.item.needs_admin ? 'Amministratore' : 'Disponibile'}</td>
+                      </tr>
+                    {/if}
+                  {/each}
+                </tbody>
               {/if}
-            {/each}
+            </table>
           </div>
         {/if}
 
+        <div class="results-foot"><span>Mostrati <strong>{filteredResults.length} {filteredResults.length === 1 ? 'elemento' : 'elementi'}</strong></span><span>·</span><span><strong>{selectedItems.size} selezionati</strong></span><span class="spacer"></span><span>Le azioni sui file non sono disponibili.</span></div>
         <div class="cleanup-notice">
-          <div><strong>Pulizia e quarantena non disponibili</strong><p>Puoi consultare e selezionare i risultati; nessuna azione sui file verrà simulata o eseguita.</p></div>
-          <button type="button" disabled title="Funzionalità non ancora disponibile">Rivedi selezione</button>
+          <div><strong>Solo consultazione</strong><p>Puoi esplorare e selezionare i risultati. Nessun file viene cancellato o messo in quarantena.</p></div>
         </div>
       </section>
     {:else if progress?.status === 'complete'}
@@ -616,6 +717,12 @@
         <div class="empty-stamp" aria-hidden="true">✓</div>
         <h2>Nessun elemento da segnalare</h2>
         <p>La scansione è terminata e non ha trovato file classificati nelle cartelle selezionate.</p>
+      </section>
+    {:else if progress?.status === 'cancelled'}
+      <section class="empty-results">
+        <div class="empty-stamp" aria-hidden="true">↗</div>
+        <h2>Scansione interrotta</h2>
+        <p>Non sono stati acquisiti candidati prima dell’interruzione. Puoi riavviare la scansione quando vuoi.</p>
       </section>
     {:else}
       <section class="welcome-empty">
@@ -813,5 +920,228 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .searching .magnifier, .searching .search-beam, .spinner { animation: none; }
+  }
+  :global(:root) { font-family: Inter, "Segoe UI", system-ui, sans-serif; color: #202b39; font-size: 13px; font-synthesis: none; }
+  :global(body) { background: #f2f4f7; color: #202b39; font: 13px/1.45 Inter, "Segoe UI", system-ui, sans-serif; }
+  :global(button), :global(input), :global(select) { font: inherit; }
+  :global(button:focus-visible), :global(input:focus-visible), :global(select:focus-visible) { outline: 3px solid #68b7a4; outline-offset: 2px; }
+  .topbar { height: 58px; padding: 0 22px; background: #fff; color: #1b2935; border-bottom: 1px solid #e1e6eb; }
+  .brand { gap: 9px; font-size: 15px; letter-spacing: -.03em; }
+  .brand-mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: #157c70; color: #fff; font-size: 22px; line-height: 1; }
+  .brand-accent { color: inherit; }
+  .topnav { display: flex; align-self: stretch; margin-left: 26px; color: #176e64; font-size: 12px; font-weight: 650; }
+  .topnav span { position: relative; display: flex; align-items: center; padding: 0 6px; }
+  .topnav .active::after { position: absolute; right: 0; bottom: 0; left: 0; height: 2px; background: #178577; content: ""; }
+  .topbar-meta { margin-left: auto; color: #4e6f61; font-size: 11px; font-weight: 600; letter-spacing: 0; }
+  .live-dot { width: 7px; height: 7px; background: #35aa7c; box-shadow: none; }
+  .layout { grid-template-columns: 252px minmax(0,1fr); min-height: calc(100vh - 58px); max-width: 1800px; background: #f5f7f9; box-shadow: 0 10px 60px #25384a12; }
+  .sidebar { min-width: 0; padding: 21px 16px; background: #fff; border-right: 1px solid #e1e6eb; }
+  .side-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+  .side-heading h2 { margin: 0; font-size: 13px; }
+  .side-heading span, .hint { color: #87929f; font-size: 11px; }
+  .hint { margin: 0 0 17px; line-height: 1.55; }
+  .side-label { margin: 16px 4px 8px; color: #9aa5b0; font-size: 10px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+  .directory-tree { min-height: 50px; max-height: min(42vh, 430px); padding: 4px 0; border: 0; border-radius: 0; background: #fff; }
+  .tree-row { grid-template-columns: 18px 15px 14px minmax(0,1fr); gap: 5px; align-items: center; padding-top: 5px; padding-bottom: 5px; }
+  .tree-row:hover { background: #f5f8f7; }
+  .tree-path { color: #576676; font-size: 11px; line-height: 1.35; }
+  .tree-toggle { color: #a5afb8; }
+  input[type="checkbox"] { width: 14px; height: 14px; accent-color: #178577; }
+  .folder-icon { color: #9aaeba; font-size: 13px; }
+  .manual-path { margin-top: 14px; }
+  .manual-path label { color: #52636d; font-size: 11px; }
+  .path-input input { padding: 8px; border-color: #cbd6da; border-radius: 6px; background: #fff; font-size: 11px; }
+  .icon-button { min-width: 34px; background: #167f71; }
+  .selected-roots { display: none; }
+  .side-note { margin-top: 20px; padding: 12px; border: 1px solid #edf1f3; border-radius: 7px; background: #f7f9fa; color: #82909b; font-size: 11px; line-height: 1.5; }
+  .side-note strong { display: block; margin-bottom: 3px; color: #52636d; }
+  .privacy-note { margin: auto 0 0; padding-top: 18px; color: #82909b; font-size: 10px; text-align: left; }
+  .dashboard { min-width: 0; padding: 21px 26px 28px; }
+  .welcome-row { display: grid; gap: 11px; align-items: stretch; }
+  .heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 2px; }
+  .heading h1 { margin: 0 0 3px; color: #253644; font: 750 20px/1.2 Inter, "Segoe UI", system-ui, sans-serif; letter-spacing: -.035em; }
+  .heading p { margin: 0; color: #8a96a2; font-size: 11px; }
+  .heading-actions { display: flex; align-items: center; gap: 8px; }
+  .btn { height: 33px; padding: 0 12px; border: 1px solid #dfe5e9; border-radius: 6px; background: #fff; color: #5a6876; font-size: 11px; font-weight: 650; white-space: nowrap; cursor: pointer; }
+  .btn.primary { padding: 0 16px; border-color: #167f71; background: #167f71; color: #fff; }
+  .btn.danger { border-color: #cf8b7c; background: #fff7f5; color: #a34a3d; }
+  .btn:disabled { opacity: .6; cursor: wait; }
+  .paths { display: flex; align-items: center; gap: 10px; margin: 0; padding: 12px 14px; border: 1px solid #e3e8ec; border-radius: 8px; background: #fff; }
+  .paths-title { flex: none; padding-right: 12px; border-right: 1px solid #e8edef; }
+  .paths-title strong, .paths-title span { display: block; }
+  .paths-title strong { color: #344853; font-size: 11px; }
+  .paths-title span { color: #97a2ad; font-size: 10px; }
+  .chips { display: flex; flex: 1; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .chip { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 7px; border: 1px solid #e3eeeb; border-radius: 5px; background: #f5f8f7; color: #526b65; font-size: 10px; }
+  .chip > span:nth-child(2) { overflow-wrap: anywhere; }
+  .chip button { flex: none; padding: 0 2px; border: 0; background: transparent; color: #829790; cursor: pointer; }
+  .default-chip { border-color: transparent; background: transparent; color: #82909b; }
+  .mascot-card { display: grid; grid-template-columns: 230px minmax(0,1fr) auto; align-items: center; gap: 15px; width: auto; height: auto; min-height: 122px; flex: none; margin: 0; overflow: hidden; border: 1px solid #214942; border-radius: 8px; background: #173834; color: #e7f6f1; }
+  .mascot-scene { position: relative; width: 230px; height: 122px; overflow: hidden; background: radial-gradient(ellipse at 42% 100%, #3b7868 0%, #224a42 42%, #183833 75%); }
+  .mascot-scene::after { position: absolute; right: 8px; bottom: 12px; left: 8px; height: 1px; background: #8fc7b14d; content: ""; }
+  .mascot-card .detective-art { position: absolute; z-index: 1; inset: 0; width: 230px; height: 122px; transform: translateX(-8px); }
+  .mascot-card .doors-art { position: absolute; z-index: 0; inset: 0; display: none; width: 230px; height: 122px; }
+  .mascot-card.doors .doors-art { display: block; }
+  .mascot-card.doors .search-beam, .mascot-card.doors .magnifier { opacity: 0; }
+  .door-run { animation: door-scroll 3.4s linear infinite; }
+  .door-run.second { animation-delay: -1.7s; }
+  @keyframes door-scroll { from { transform: translateX(250px); } to { transform: translateX(-190px); } }
+  .mascot-copy { min-width: 0; padding: 10px 0; }
+  .mascot-eyebrow { color: #92cabb; font-size: 9px; font-weight: 750; letter-spacing: .11em; text-transform: uppercase; }
+  .mascot-copy h2 { margin: 4px 0; color: #fff; font-size: 14px; letter-spacing: -.02em; }
+  .mascot-copy p { max-width: 430px; margin: 0; color: #b5d3c8; font-size: 10px; line-height: 1.55; }
+  .mascot-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; padding: 12px 16px 12px 0; }
+  .mascot-buttons button { padding: 6px 9px; border: 1px solid #709a8e; border-radius: 5px; background: #ffffff0b; color: #c2ddd3; font-size: 10px; font-weight: 650; cursor: pointer; }
+  .mascot-buttons button[aria-pressed="true"] { border-color: #d7efe5; background: #d7efe5; color: #205d4e; }
+  .stats-grid { gap: 10px; margin: 0 0 10px; }
+  .stat-card { padding: 13px 15px; border-color: #e3e8ec; border-radius: 8px; background: #fff; box-shadow: none; }
+  .accent-card { border-top: 1px solid #e3e8ec; padding-top: 13px; }
+  .stat-label { color: #7d8b98; font-size: 10px; letter-spacing: .04em; }
+  .stat-card strong { margin: 7px 0 1px; color: #253644; font: 750 20px/1.1 Inter, "Segoe UI", system-ui, sans-serif; letter-spacing: -.04em; }
+  .stat-card .date-stat { font: 650 12px/1.35 Inter, "Segoe UI", system-ui, sans-serif; }
+  .stat-foot { color: #a0aab3; font-size: 10px; }
+  .status-strip { gap: 8px; margin-top: 0; padding: 8px 11px; border-color: #e3e8ec; border-radius: 6px; background: #fff; color: #687985; font-size: 10px; }
+  .status-icon { background: #faf4e9; color: #7f6a45; }
+  .status-icon.admin-ok { background: #e8f4f1; color: #168272; }
+  .progress-panel { gap: 12px; margin-top: 10px; padding: 12px; border-color: #d4e7e1; border-radius: 7px; background: #eff8f5; }
+  .progress-panel strong { color: #24574e; font-size: 12px; }
+  .progress-panel p { margin: 2px 0; color: #526b65; font-size: 10px; }
+  .progress-panel small { color: #748a83; font-size: 10px; }
+  .progress-copy { min-width: 0; }
+  .progress-state { color: #167f71; font-size: 9px; }
+  .partial-result-note { margin-top: 10px; padding: 9px 12px; border: 1px solid #ead8b5; border-radius: 6px; background: #fff8e9; color: #795b27; font-size: 11px; font-weight: 650; }
+  .error-banner { padding: 10px 12px; border-color: #e1b4ab; border-radius: 6px; background: #fae9e4; font-size: 11px; }
+  .charts-grid { gap: 10px; margin-top: 10px; }
+  .chart-card { padding: 12px 15px; border-color: #e3e8ec; border-radius: 8px; background: #fff; }
+  .card-heading { align-items: baseline; margin-bottom: 10px; }
+  .card-heading .eyebrow { margin-bottom: 2px; color: #8997a4; font-size: 9px; }
+  .card-heading h2, .results-header h2 { color: #415463; font: 700 13px/1.25 Inter, "Segoe UI", system-ui, sans-serif; }
+  .chart-total { color: #9aa7b0; font: 10px Inter, "Segoe UI", system-ui, sans-serif; }
+  .chart-content { gap: 16px; min-height: 92px; margin-top: 8px; }
+  .pie { flex-basis: 88px; width: 88px; height: 88px; }
+  .pie::before { width: 60px; height: 60px; background: #fff; }
+  .pie span { color: #344a45; font: 750 11px/1.1 Inter, "Segoe UI", system-ui, sans-serif; }
+  .pie small { color: #9aa7b0; font-size: 9px; }
+  .legend { max-height: 100px; }
+  .legend li { gap: 6px; margin: 5px 0; color: #71818d; font-size: 10px; }
+  .legend li strong { color: #526673; font-size: 10px; }
+  .legend-dot { width: 7px; height: 7px; border-radius: 2px; }
+  .chart-note { color: #9aa7b0; font-size: 9px; }
+  .results-section { margin-top: 12px; overflow: hidden; border: 1px solid #e1e7eb; border-radius: 8px; background: #fff; }
+  .results-header { align-items: center; gap: 12px; padding: 14px 16px 10px; }
+  .results-header .eyebrow { margin-bottom: 2px; color: #8997a4; font-size: 9px; }
+  .result-count { color: #97a2ad; font-size: 10px; }
+  .result-toolbar { gap: 7px; margin: 0; padding: 0 16px 11px; }
+  .searchbox { min-height: 30px; padding: 4px 9px; border-color: #e5eaed; border-radius: 5px; background: #f8fafb; }
+  .searchbox input { font-size: 11px; }
+  .group-select { display: flex; align-items: center; gap: 7px; color: #7b8994; font-size: 10px; white-space: nowrap; }
+  .select { height: 30px; padding: 0 9px; border: 1px solid #e3e9ec; border-radius: 5px; background: #fff; color: #5e6f7a; font-size: 10px; }
+  .selection-note { margin: 0 16px 10px; border-left-color: #178577; border-radius: 0 4px 4px 0; background: #eff8f5; color: #526b65; font-size: 10px; }
+  .table-wrap { width: 100%; overflow: auto; }
+  .results-table { width: 100%; min-width: 740px; border-collapse: collapse; table-layout: fixed; text-align: left; }
+  .results-table .col-name { width: 42%; }
+  .results-table .col-size { width: 12%; }
+  .results-table .col-risk { width: 15%; }
+  .results-table .col-reason { width: 22%; }
+  .results-table .col-admin { width: 9%; }
+  .results-table th { height: 32px; padding: 0 10px; border-top: 1px solid #edf1f3; border-bottom: 1px solid #e8edef; background: #f8fafb; color: #91a0ad; font-size: 9px; font-weight: 700; letter-spacing: .055em; text-transform: uppercase; }
+  .results-table th:first-child, .results-table td:first-child { padding-left: 16px; }
+  .results-table td { height: auto; padding: 8px 10px; border-bottom: 1px solid #f0f3f5; color: #60707e; font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
+  .results-table .name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .results-table input[type="checkbox"] { flex: none; margin: 0; }
+  .file-icon { display: grid; place-items: center; flex: none; width: 21px; height: 23px; border: 1px solid #dbe5e8; border-radius: 4px; background: #f7faf9; color: #90aaa2; font-size: 11px; }
+  .file-detail { display: block; min-width: 0; }
+  .file-detail strong { display: block; color: #415463; font-size: 10px; font-weight: 650; overflow-wrap: anywhere; }
+  .path-sub { display: block; margin-top: 2px; color: #8c9aa4; font-size: 9px; line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }
+  .results-table .group-row td { background: #f7faf9; color: #415950; font-weight: 650; }
+  .group-title { color: #276d61; }
+  .count { margin-left: 4px; color: #98aaa3; font-size: 9px; font-weight: 500; }
+  .badge { display: inline-flex; align-items: center; border-radius: 4px; background: #fff5e3; color: #aa7a2d; font-size: 9px; font-weight: 650; padding: 3px 6px; white-space: nowrap; }
+  .badge.safe { background: #eaf6ef; color: #43825c; }
+  .path-group .name { min-width: 0; }
+  .path-name { padding-left: min(calc(var(--depth) * 18px), 126px); }
+  .path-group .group-title { min-width: 0; overflow-wrap: anywhere; }
+  .results-foot { display: flex; align-items: center; gap: 10px; padding: 10px 16px; color: #99a5af; font-size: 10px; }
+  .results-foot strong { color: #60717e; }
+  .results-foot .spacer { flex: 1; }
+  .empty-state, .empty-results { padding: 20px; color: #82909b; font-size: 11px; text-align: center; }
+  .empty-results { margin: 12px 0 0; border-color: #e3e8ec; border-radius: 8px; background: #fff; }
+  .empty-results h2 { color: #344853; }
+  .welcome-empty { margin-top: 12px; border-color: #d8e2e4; border-radius: 8px; background: #fff; }
+  .welcome-empty h2 { color: #344853; }
+  .welcome-empty p { color: #82909b; }
+  .cleanup-notice { margin: 0; padding: 10px 16px; border: 0; border-top: 1px solid #e8edef; border-radius: 0; background: #f8fafb; }
+  .cleanup-notice strong { color: #52636d; font-size: 10px; }
+  .cleanup-notice p { color: #82909b; font-size: 10px; }
+  footer { margin-top: 12px; color: #9ca8b1; font-size: 10px; }
+  @media (max-width: 1000px) {
+    .layout { grid-template-columns: 210px minmax(0,1fr); }
+    .sidebar { padding: 18px 12px; }
+    .dashboard { padding: 18px; }
+    .charts-grid { grid-template-columns: 1fr; }
+    .topnav { margin-left: 14px; }
+    .topbar-meta { display: none; }
+    .mascot-card { grid-template-columns: 180px minmax(0,1fr); }
+    .mascot-scene { width: 180px; }
+    .mascot-card .detective-art, .mascot-card .doors-art { width: 180px; }
+    .mascot-buttons { grid-column: 2; justify-content: flex-start; padding: 0 12px 12px 0; }
+    .mascot-scene { grid-row: span 2; height: 100%; min-height: 122px; }
+    .mascot-copy { padding-bottom: 0; }
+  }
+  @media (max-width: 700px) {
+    .topbar { height: 54px; padding: 0 14px; }
+    .topnav { margin-left: 0; }
+    .workspace, .layout { display: block; }
+    .layout { min-height: calc(100vh - 54px); }
+    .sidebar { min-height: 0; padding: 15px; border-right: 0; border-bottom: 1px solid #e1e6eb; }
+    .hint { margin-bottom: 9px; }
+    .side-label { margin-top: 9px; }
+    .directory-tree { max-height: 220px; }
+    .side-note, .privacy-note { display: none; }
+    .manual-path { margin-top: 9px; }
+    .dashboard { padding: 16px 14px 22px; }
+    .heading { align-items: flex-start; gap: 8px; }
+    .heading h1 { font-size: 18px; }
+    .heading-actions .btn { padding: 0 9px; font-size: 10px; }
+    .paths { align-items: flex-start; padding: 10px; }
+    .paths-title { min-width: 72px; }
+    .mascot-card { grid-template-columns: 125px minmax(0,1fr); gap: 10px; min-height: 118px; }
+    .mascot-scene { width: 125px; }
+    .mascot-card .detective-art, .mascot-card .doors-art { width: 125px; }
+    .mascot-card .detective-art { transform: translateX(-40px); }
+    .mascot-copy { padding: 9px 9px 0 0; }
+    .mascot-copy h2 { font-size: 12px; }
+    .mascot-copy p { font-size: 9px; }
+    .mascot-buttons { grid-column: 2; padding: 0 8px 9px 0; }
+    .mascot-buttons button { padding: 5px 7px; font-size: 9px; }
+    .stats-grid { gap: 7px; margin-top: 0; }
+    .stat-card { padding: 10px; }
+    .stat-card strong { font-size: 17px; }
+    .stat-label, .stat-foot { font-size: 9px; }
+    .status-strip { align-items: flex-start; }
+    .charts-grid { gap: 8px; }
+    .chart-card { padding: 11px; }
+    .results-header { align-items: flex-start; }
+    .result-toolbar { flex-wrap: wrap; padding-inline: 10px; }
+    .searchbox { flex-basis: 100%; }
+    .results-table { min-width: 680px; }
+    .path-name { padding-left: min(calc(var(--depth) * 18px), 72px); }
+    .path-group .name { max-width: calc(100vw - 70px); }
+    .results-foot { flex-wrap: wrap; padding-inline: 10px; }
+    .results-foot .spacer { flex: 1 1 100%; }
+    footer { text-align: center; }
+  }
+  @media (max-width: 430px) {
+    .topbar-meta { display: none; }
+    .heading { flex-direction: column; }
+    .heading-actions { align-self: stretch; }
+    .heading-actions .btn { width: 100%; }
+    .charts-grid { grid-template-columns: 1fr; }
+    .legend { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .searching .magnifier, .searching .search-beam, .door-run, .spinner { animation: none !important; }
+    .door-run { transform: translateX(90px); }
+    .door-run.second { display: none; }
   }
 </style>
