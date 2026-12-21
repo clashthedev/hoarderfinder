@@ -174,6 +174,17 @@ class ControlTests(Base):
             final = run_scan([], store=st, resume=partial.scan_id)
             self.assertEqual(sum(1 for i in scanner.local_items(final) if i.category == "Duplicates"), 1)
 
+    def test_progress_reports_measured_work_and_unknown_inventory_total(self):
+        events = []
+        result = run_scan([self.root], on_progress=lambda *event: events.append(event))
+        inventory_events = [event for event in events if event[0] == "inventory"]
+        hash_events = [event for event in events if event[0] == "hashing"]
+        self.assertEqual(result.status, "complete")
+        self.assertIsNone(next(event for event in inventory_events if event[1] is None)[3])
+        self.assertEqual(inventory_events[-1][2:], (5, 5))
+        self.assertEqual(hash_events[0][2:], (0, 2))
+        self.assertEqual(hash_events[-1][2:], (2, 2))
+
     def test_throttle_paces_files(self):
         sleeps = []
         clock = [0.0]
