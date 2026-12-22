@@ -147,10 +147,13 @@ max_mb_per_sec = 50
 
 ## Roadmap alignment
 
-The repository skill `roadmap-alignment` helps compare the roadmap, issues and
-PR integration into the default branch. Ask Copilot to check roadmap alignment,
-or run `python .github/skills/roadmap-alignment/scripts/check_integration.py`
-with GitHub CLI authenticated. It is an on-demand check, not continuous monitoring.
+The repository skill `roadmap-alignment` compares the roadmap, issues and PR
+integration into the default branch, then recommends a development order based
+on verified prerequisites. Ask Copilot to check roadmap alignment. Its read-only
+PR integration audit can also be run with
+`python .github/skills/roadmap-alignment/scripts/check_integration.py` using an
+authenticated GitHub CLI; the ordering requires the skill's broader analysis.
+This is an on-demand check, not continuous monitoring.
 
 ## Tests
 
