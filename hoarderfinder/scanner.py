@@ -222,6 +222,7 @@ def hash_duplicates(
     cache_get: Optional[Callable[[ScanRecord], Optional[str]]] = None,
     on_hashed: Optional[Callable[[ScanRecord], None]] = None,
     progress: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[Optional[str], int, int], None]] = None,
 ) -> None:
     """Fill `record.hash` for files that share their size with another file (cheap prefix hash first)."""
     control = control or ScanControl()
@@ -229,15 +230,21 @@ def hash_duplicates(
     for r in records:
         if r.kind == FILE and r.size > 0:
             by_size.setdefault(r.size, []).append(r)
-    for group in by_size.values():
-        if len(group) < 2:
-            continue
+    groups = [group for group in by_size.values() if len(group) > 1]
+    total = sum(len(group) for group in groups)
+    processed = 0
+    if on_progress and total:
+        on_progress(None, processed, total)
+    for group in groups:
         quick: dict = {}
         for r in group:
             control.check()
             h = _hash(r.path, 4096, control)
             if h:
                 quick.setdefault(h, []).append(r)
+            processed += 1
+            if on_progress:
+                on_progress(r.path, processed, total)
         for same_prefix in quick.values():
             if len(same_prefix) < 2:
                 continue
@@ -269,6 +276,7 @@ def run_scan(
     source_id: str = "local",
     device_id: Optional[str] = None,
     progress: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[str, Optional[str], int, Optional[int]], None]] = None,
 ) -> ScanResult:
     """Inventory (and hash duplicate candidates) into a ScanResult; cancellable and resumable.
 
@@ -297,6 +305,17 @@ def run_scan(
     if store is not None and scan_id is None:
         scan_id = store.start_scan(source_id, device_id, roots, started)
 
+    inventory_files = sum(rec.kind == FILE for rec in records)
+
+    def report(phase: str, path: Optional[str], processed: int, total: Optional[int]) -> None:
+        if on_progress:
+            on_progress(phase, path, processed, total)
+
+    def directory_progress(path: str) -> None:
+        if progress:
+            progress(path)
+        report("inventory", path, inventory_files, None)
+
     pending: list = []
     cp: dict = {"cursor": cursor}
 
@@ -316,12 +335,17 @@ def run_scan(
 
     status = COMPLETE
     try:
+        report("inventory", None, inventory_files, None)
         if not (cursor and cursor.get("inventory_done")):
             for rec in inventory(roots, cfg, source_id=source_id, device_id=device_id, control=control,
-                                 cursor=cursor, on_dir=progress, checkpoint=on_checkpoint):
+                                 cursor=cursor, on_dir=directory_progress, checkpoint=on_checkpoint):
                 records.append(rec)
                 pending.append(rec)
+                if rec.kind == FILE:
+                    inventory_files += 1
+                    report("inventory", rec.path, inventory_files, None)
             cp["cursor"], cp["dirty"] = {"inventory_done": True}, True
+            report("inventory", None, inventory_files, inventory_files)
         if cfg.duplicates and "duplicates" not in cfg.disabled:
             hashed: list = []
 
@@ -335,7 +359,8 @@ def run_scan(
                     hashed.clear()
             try:
                 hash_duplicates(records, control=control, cache_get=cache_get, on_hashed=on_hashed,
-                                progress=progress)
+                                progress=progress,
+                                on_progress=lambda path, done, total: report("hashing", path, done, total))
             finally:
                 if store is not None:
                     store.cache_put(source_id, hashed)

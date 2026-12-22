@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import socket
+import string
 import threading
 import uuid
 import webbrowser
@@ -26,6 +27,7 @@ from . import audit, quarantine
 from .config import Config
 from .control import ScanControl
 from .deleter import delete_paths
+from .privileges import is_admin
 from .scanner import default_roots, local_items, run_scan
 from .state import StateStore
 
@@ -74,6 +76,9 @@ class ScanProgress(BaseModel):
     path: Optional[str] = None
     error: Optional[str] = None
     scan_id: Optional[int] = None
+    phase: Optional[str] = None
+    files_processed: int = 0
+    total_files: Optional[int] = None
 
 
 class ScanItem(BaseModel):
@@ -105,6 +110,21 @@ class HistoryEntry(BaseModel):
     item_bytes: int
 
 
+class BrowseDirectory(BaseModel):
+    name: str
+    path: str
+
+
+class BrowseResponse(BaseModel):
+    path: Optional[str]
+    directories: List[BrowseDirectory]
+
+
+class SystemStatus(BaseModel):
+    device_id: str
+    is_admin: bool
+
+
 @dataclass
 class Job:
     id: str
@@ -112,8 +132,12 @@ class Job:
     path: Optional[str] = None
     error: Optional[str] = None
     scan_id: Optional[int] = None
+    phase: Optional[str] = "inventory"
+    files_processed: int = 0
+    total_files: Optional[int] = None
     items: list = field(default_factory=list)
     identities: dict = field(default_factory=dict)
+    control: Optional[ScanControl] = None
 
 
 def _identity(path: str):
@@ -138,9 +162,10 @@ class ScanService:
         if any(not p.strip() or not Path(p).is_dir() for p in roots):
             raise ValueError("Every scan root must be an existing directory")
         with self.lock:
-            if self.cleaning or any(j.status == "running" for j in self.jobs.values()):
+            if self.cleaning or any(j.status in ("running", "cancelling") for j in self.jobs.values()):
                 raise RuntimeError("A scan or cleanup is already running")
-            job = Job(uuid.uuid4().hex)
+            job = Job(uuid.uuid4().hex, control=ScanControl(self.config.max_files_per_sec,
+                                                            self.config.max_mb_per_sec))
             self.jobs[job.id] = job
         threading.Thread(target=self._run, args=(job, roots), daemon=True).start()
         return job.id
@@ -150,10 +175,19 @@ class ScanService:
             with self.lock:
                 job.path = path
 
+        def on_progress(phase, path, processed, total):
+            with self.lock:
+                job.phase = phase
+                if path is not None:
+                    job.path = path
+                job.files_processed = processed
+                job.total_files = total
+
         try:
-            control = ScanControl(self.config.max_files_per_sec, self.config.max_mb_per_sec)
+            control = job.control
             with StateStore(self.state_db) as store:
-                result = run_scan(roots, self.config.rules, control=control, store=store, progress=progress)
+                result = run_scan(roots, self.config.rules, control=control, store=store, progress=progress,
+                                  on_progress=on_progress)
                 items = local_items(result, self.config.rules, excludes=self.config.excludes)
             identities = {}
             for item in items:
@@ -166,19 +200,37 @@ class ScanService:
                 job.identities = identities
                 job.scan_id = result.scan_id
                 job.status = result.status
+                job.phase = "complete" if result.status == "complete" else result.status
         except Exception as exc:
             log.exception("Scan failed")
             with self.lock:
                 job.error = str(exc)
                 job.status = "failed"
+                job.phase = "failed"
+
+    def cancel(self, job_id: str):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                raise HTTPException(404, "Scan not found")
+            if job.status == "running":
+                job.status = "cancelling"
+                if job.control:
+                    job.control.cancel()
+            return self._snapshot(job)
+
+    @staticmethod
+    def _snapshot(job: Job):
+        return {"id": job.id, "status": job.status, "path": job.path,
+                "error": job.error, "scan_id": job.scan_id, "phase": job.phase,
+                "files_processed": job.files_processed, "total_files": job.total_files}
 
     def snapshot(self, job_id: str):
         with self.lock:
             job = self.jobs.get(job_id)
             if job is None:
                 raise HTTPException(404, "Scan not found")
-            return {"id": job.id, "status": job.status, "path": job.path,
-                    "error": job.error, "scan_id": job.scan_id}, list(job.items)
+            return self._snapshot(job), list(job.items)
 
     def history(self, limit: int):
         with StateStore(self.state_db) as store:
@@ -195,7 +247,7 @@ class ScanService:
                 raise HTTPException(404, "Scan not found")
             if job.status != "complete":
                 raise HTTPException(409, "Only completed scans can be cleaned")
-            if self.cleaning or any(j.status == "running" for j in self.jobs.values()):
+            if self.cleaning or any(j.status in ("running", "cancelling") for j in self.jobs.values()):
                 raise HTTPException(409, "A scan or cleanup is already running")
             available = {item["path"] for item in job.items}
             if len(set(paths)) != len(paths) or not set(paths).issubset(available):
@@ -255,6 +307,10 @@ def create_api(service: ScanService) -> APIRouter:
     def scan_status(job_id: str):
         return service.snapshot(job_id)[0]
 
+    @router.post("/scans/{job_id}/cancel", response_model=ScanProgress, status_code=202)
+    def cancel_scan(job_id: str):
+        return service.cancel(job_id)
+
     @router.get("/scans/{job_id}/events", response_class=StreamingResponse,
                 responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}})
     async def scan_events(job_id: str, request: Request):
@@ -270,7 +326,7 @@ def create_api(service: ScanService) -> APIRouter:
                     previous = payload
                 else:
                     yield ": keepalive\n\n"
-                if snapshot["status"] != "running":
+                if snapshot["status"] in ("complete", "cancelled", "failed"):
                     break
                 await asyncio.sleep(0.5)
         return StreamingResponse(events(), media_type="text/event-stream")
@@ -278,7 +334,7 @@ def create_api(service: ScanService) -> APIRouter:
     @router.get("/scans/{job_id}/results", response_model=List[ScanItem])
     def scan_results(job_id: str):
         snapshot, items = service.snapshot(job_id)
-        if snapshot["status"] == "running":
+        if snapshot["status"] in ("running", "cancelling"):
             raise HTTPException(409, "Scan is still running")
         if snapshot["status"] == "failed":
             raise HTTPException(409, "Scan failed")
@@ -328,6 +384,32 @@ def create_api(service: ScanService) -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
         except OSError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @router.get("/browse", response_model=BrowseResponse)
+    def browse(path: Optional[str] = Query(None, description="Directory to list; omitted lists filesystem roots")):
+        if path is None:
+            if os.name == "nt":
+                drives = [f"{letter}:{os.sep}" for letter in string.ascii_uppercase
+                          if Path(f"{letter}:{os.sep}").is_dir()]
+                return {"path": None, "directories": [{"name": drive, "path": drive} for drive in drives]}
+            path = os.path.abspath(os.sep)
+        directory = Path(os.path.abspath(os.path.expanduser(path)))
+        if not directory.is_dir():
+            raise HTTPException(404, "Directory not found")
+        try:
+            directories = [
+                {"name": entry.name, "path": entry.path}
+                for entry in os.scandir(directory)
+                if entry.is_dir(follow_symlinks=False)
+            ]
+        except OSError as exc:
+            raise HTTPException(403, f"Cannot list directory: {exc.strerror or exc}") from exc
+        directories.sort(key=lambda entry: (entry["name"].casefold(), entry["name"]))
+        return {"path": str(directory), "directories": directories}
+
+    @router.get("/system", response_model=SystemStatus)
+    def system_status():
+        return {"device_id": socket.gethostname() or "unknown", "is_admin": is_admin()}
 
     return router
 
