@@ -145,6 +145,13 @@ max_mb_per_sec = 50
 
 `Ctrl+C` during a recorded scan cancels it cleanly, prints partial results (nothing is deleted, exit code 130) and keeps a checkpoint; continue with `--resume [ID]`. `--max-files-per-sec` and `--max-mb-per-sec` throttle the scan loop and hashing I/O.
 
+## Roadmap alignment
+
+The repository skill `roadmap-alignment` helps compare the roadmap, issues and
+PR integration into the default branch. Ask Copilot to check roadmap alignment,
+or run `python .github/skills/roadmap-alignment/scripts/check_integration.py`
+with GitHub CLI authenticated. It is an on-demand check, not continuous monitoring.
+
 ## Tests
 
 Run the test suite with:
