@@ -1,6 +1,6 @@
 ---
 name: roadmap-alignment
-description: Verifica la coerenza tra roadmap, issue, branch e pull request di HoarderFinder. Usala prima di pianificare sviluppi e quando si controlla se lavoro già completato è realmente arrivato sul branch principale.
+description: Verifica la coerenza tra roadmap, issue, branch e pull request di HoarderFinder e ordina gli sviluppi in base ai prerequisiti. Usala prima di pianificare sviluppi e quando si controlla se lavoro già completato è realmente arrivato sul branch principale.
 ---
 
 # Verifica coerenza roadmap
@@ -28,13 +28,21 @@ Per una PR aperta verso un branch intermedio, controlla se esiste una PR aperta 
 3. Verifica codice e test effettivamente presenti nel branch predefinito, non solo nel worktree corrente. Se necessario usa `git fetch` del branch predefinito e letture tramite `git show`, senza cambiare checkout né modificare il lavoro corrente. Confronta il comportamento con i criteri della roadmap e documenta ciò che non riesci a verificare.
 4. Evidenzia dipendenze tra PR, branch intermedi senza integrazione finale, funzionalità potenzialmente già implementate e roadmap/issue incoerenti. Non dichiarare duplicati o regressioni senza evidenza.
 
-## 3. Riporta e previeni
+## 3. Ordina gli sviluppi per dipendenze
+
+1. Per ogni attività rilevante individua i prerequisiti tecnici e funzionali effettivi, non soltanto l'ordine delle fasi nella roadmap. Usa codice su branch predefinito, criteri delle issue, PR e test come evidenza; specifica quali prerequisiti sono soddisfatti, incompleti o non verificati.
+2. Costruisci le dipendenze tra attività: indica cosa sblocca ciascun prerequisito e perché è necessario. Un refactoring del core condiviso va prima delle parti di server o GUI che lo richiedono realmente, se non è già disponibile e verificato. Non bloccare l'intero server o l'intera GUI per dipendenze che riguardano solo una funzionalità.
+3. Proponi un ordine eseguibile: prima i prerequisiti ancora mancanti, poi le attività sbloccate. Distingui lavori indipendenti eseguibili in parallelo e attività bloccate; identifica eventuali cicli e la verifica o decisione necessaria per risolverli. Non inventare dipendenze: separa quelle accertate da ipotesi o preferenze architetturali.
+4. Tra attività senza vincoli reciproci considera valore, rischio, urgenza e costo, spiegando i compromessi. Problemi urgenti o di sicurezza possono avere priorità anche se non seguono l'ordine generale; non introdurre refactoring non necessari.
+
+## 4. Riporta e previeni
 
 Riferisci in italiano:
 
 - **Perimetro e aggiornamento:** repository, branch predefinito, SHA e limiti del controllo.
-- **Priorità:** lavoro integrato, non ancora dimostrato su branch predefinito, in corso e non verificabile, con link a PR/issue e prove. Distingui differenze effettive da semplici divergenze di cronologia.
+- **Stato:** lavoro integrato, non ancora dimostrato su branch predefinito, in corso e non verificabile, con link a PR/issue e prove. Distingui differenze effettive da semplici divergenze di cronologia.
 - **Roadmap:** voci coerenti, obsolete o incerte, con criteri mancanti e riferimenti.
+- **Ordine consigliato:** elenco numerato delle attività concrete con prerequisiti, stato, motivazione, cosa sbloccano e riferimenti alle evidenze. Indica quali possono procedere in parallelo, quali sono bloccate o incerte e quale verifica o decisione le sbloccherebbe.
 - **Prossima azione:** per ciascuna divergenza, suggerisci verifica, integrazione o aggiornamento; specifica dipendenze e rischi. Non proporre di reimplementare prima di controllare l'esistente.
 
 Per nuovi sviluppi raccomanda branch dal branch predefinito aggiornato e PR verso di esso. Se servono PR dipendenti, traccia esplicitamente una PR finale verso il branch predefinito e verifica l'integrazione a ogni passaggio. Una voce è completata solo quando i criteri sono verificati sul branch predefinito e i riferimenti a PR e issue sono coerenti. Proponi eventuali modifiche a CI, protezioni, roadmap o issue separatamente: non applicarle senza autorizzazione.
